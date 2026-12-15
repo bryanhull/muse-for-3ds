@@ -1,0 +1,1356 @@
+// ui.c - citro2d interface for Muse for 3DS.
+//
+// Top screen: branded header + status pill; either the QR/LAN sign-in card or
+// Jolly (Muse's mascot) with connection state.
+// Bottom screen: chat bubbles with word-wrapped text, streaming reply,
+// typing indicator and an input bar.
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+
+#include <3ds.h>
+#include <citro2d.h>
+
+#include "ui.h"
+#include "ui_atlas.h"
+#include "ui_logo.h"
+#include "muse_link.h"
+#include "qrcode.h"
+
+// Landscape (upright) canvas sizes, and the portrait canvas used when the
+// screens are rotated: the UI is then laid out 240 wide and turned onto the
+// physical screen with the citro2d view matrix, so 240x400 / 240x320 maps
+// 1:1 onto the 400x240 / 320x240 screens (no scaling, pixels stay crisp).
+#define TOP_W 400
+#define TOP_H 240
+#define BOT_W 320
+#define BOT_H 240
+#define PORT_W 240
+#define PORT_TOP_H 400
+#define PORT_BOT_H 320
+
+// Screen rotation. ROT_CW: the player turns the console 90 degrees clockwise
+// (the top screen ends up on the right, held like a book) so the UI turns the
+// other way on the device's own screen and reads upright to them. ROT_CCW is
+// the mirror case (console turned counter-clockwise, top screen on the left).
+enum { ROT_NONE = 0, ROT_CW = 1, ROT_CCW = 2 };
+static int s_rot = ROT_NONE;
+static const char *ROT_FILE = "sdmc:/muse/rotation.txt";
+
+static int ui_portrait(void) { return s_rot != ROT_NONE; }
+static float top_w(void) { return ui_portrait() ? (float)PORT_W : (float)TOP_W; }
+static float top_h(void) { return ui_portrait() ? (float)PORT_TOP_H : (float)TOP_H; }
+static float bot_w(void) { return ui_portrait() ? (float)PORT_W : (float)BOT_W; }
+static float bot_h(void) { return ui_portrait() ? (float)PORT_BOT_H : (float)BOT_H; }
+static float chat_view_h(void) { return bot_h() - 36.0f; }
+
+enum { F_SMALL = 0, F_BODY = 1, F_BOLD = 2, F_HEAD = 3, F_TITLE = 4 };
+
+// Palette: light theme sampled from the Muse app (Muse_FieldTrip.mp4):
+//   background #FAFAFA, Muse bubbles #EAEAEC, user bubbles #CEE7FD,
+//   white pill cards/inputs #FFFFFF with soft shadows, primary text #0E0F11,
+//   placeholder/secondary grays #88898B / #6B6E73.
+// Brand blues stay on the exact muse.ai tokens:
+//   --hatch-accent #4B93FF, hover #82B4FF, --blue-650 #0064D4,
+//   accent gradient #7CC9FF -> #08F, official logo blue #0082FB.
+#define COL_BG_TOP C2D_Color32(0xFF, 0xFF, 0xFF, 255)     // top of screen gradient
+#define COL_BG_TOP2 C2D_Color32(0xF7, 0xF7, 0xF8, 255)    // bottom of screen gradient
+#define COL_BG_BOT C2D_Color32(0xFA, 0xFA, 0xFA, 255)     // #FAFAFA app background
+#define COL_SURFACE C2D_Color32(0xFF, 0xFF, 0xFF, 255)    // white pills / cards
+#define COL_SURFACE2 C2D_Color32(0xF0, 0xF0, 0xF2, 255)   // neutral chip / badge
+#define COL_ACCENT C2D_Color32(0x4B, 0x93, 0xFF, 255)     // #4B93FF hatch accent
+#define COL_ACCENT2 C2D_Color32(0x82, 0xB4, 0xFF, 255)    // #82B4FF hatch accent hover
+#define COL_ACCENT_DEEP C2D_Color32(0x00, 0x64, 0xD4, 255) // #0064D4 blue-650
+#define COL_ACCENT_BRIGHT C2D_Color32(0x7C, 0xC9, 0xFF, 255) // #7CC9FF gradient start
+#define COL_ACCENT_END C2D_Color32(0x00, 0x88, 0xFF, 255) // #0088FF gradient end / working
+#define COL_LOGO C2D_Color32(0x00, 0x82, 0xFB, 255)       // #0082FB official logo gradient start
+#define COL_TEXT C2D_Color32(0x0E, 0x0F, 0x11, 255)       // #0E0F11 primary text
+#define COL_DIM C2D_Color32(0x6B, 0x6E, 0x73, 255)        // secondary text
+#define COL_DIM2 C2D_Color32(0x88, 0x89, 0x8B, 255)       // #88898B placeholder text
+#define COL_GREEN C2D_Color32(0x27, 0xB9, 0x34, 255)      // #27B934 green-450
+#define COL_AMBER C2D_Color32(0xF3, 0xB6, 0x28, 255)      // #F3B628 yellow-500
+#define COL_RED C2D_Color32(0xFF, 0x69, 0x72, 255)        // #FF6972 red-400 (dot)
+#define COL_ERROR C2D_Color32(0xD2, 0x2F, 0x3C, 255)      // readable red for error text
+#define COL_LINE C2D_Color32(0xE4, 0xE4, 0xE7, 255)       // hairline
+#define COL_WHITE C2D_Color32(0xFF, 0xFF, 0xFF, 255)
+#define COL_INK C2D_Color32(0x0E, 0x0F, 0x11, 255)        // QR ink
+#define COL_BUBBLE C2D_Color32(0xEA, 0xEA, 0xEC, 255)     // #EAEAEC Muse bubble
+#define COL_USER C2D_Color32(0xCE, 0xE7, 0xFD, 255)       // #CEE7FD user bubble
+#define COL_SHADOW C2D_Color32(0x00, 0x00, 0x00, 255)     // always use with col_a()
+
+static C3D_Tex s_tex;
+static Tex3DS_SubTexture s_sub[UI_GLYPH_COUNT];
+static C3D_Tex s_logo_tex;
+static Tex3DS_SubTexture s_logo_sub;
+static C2D_Image s_logo_img;
+static C3D_RenderTarget *s_top;
+static C3D_RenderTarget *s_bottom;
+
+// ---------------------------------------------------------------------------
+// history
+// ---------------------------------------------------------------------------
+
+#define MAX_HIST 60
+#define HIST_TEXT 6000
+
+static char s_hist[MAX_HIST][HIST_TEXT];
+static int s_hist_role[MAX_HIST];
+static int s_hist_n;
+static char s_stream[HIST_TEXT];
+static size_t s_stream_len;
+static int s_stream_on;
+static int s_stream_waiting; // thinking, no text yet
+
+static int s_ver = 1;
+static int s_layout_ver = 0;
+static float s_msg_h[MAX_HIST];
+static float s_stream_h;
+static float s_rec_h;
+static float s_total_h;
+static float s_scroll_up = 0;
+static float s_scroll_max = 0;
+
+// Live push-to-talk recording indicator (mirrored from ui_state_t in ui_draw).
+static int s_rec_on;
+static float s_rec_level;
+static unsigned s_rec_ms;
+
+// Transient snackbar (auto-rotate toggle feedback).
+#define TOAST_MS 2400u
+static char s_toast[64];
+static unsigned s_toast_until;
+
+void ui_history_push(int role, const char *text)
+{
+    if (s_hist_n == MAX_HIST) {
+        memmove(s_hist[0], s_hist[1], sizeof(s_hist[0]) * (MAX_HIST - 1));
+        memmove(s_hist_role, s_hist_role + 1, sizeof(s_hist_role[0]) * (MAX_HIST - 1));
+        s_hist_n--;
+    }
+    snprintf(s_hist[s_hist_n], HIST_TEXT, "%s", text);
+    s_hist_role[s_hist_n] = role;
+    s_hist_n++;
+    s_ver++;
+}
+
+void ui_history_update_last(int role, const char *text)
+{
+    if (s_hist_n > 0 && s_hist_role[s_hist_n - 1] == role) {
+        snprintf(s_hist[s_hist_n - 1], HIST_TEXT, "%s", text);
+        s_ver++;
+    } else {
+        ui_history_push(role, text);
+    }
+}
+
+void ui_history_clear(void)
+{
+    s_hist_n = 0;
+    s_scroll_up = 0;
+    s_ver++;
+}
+
+void ui_stream_begin(void)
+{
+    s_stream_on = 1;
+    s_stream_waiting = 0;
+    s_stream_len = 0;
+    s_stream[0] = '\0';
+    s_scroll_up = 0;
+    s_ver++;
+}
+
+void ui_stream_append(const char *text)
+{
+    size_t n = strlen(text);
+    if (s_stream_len + n >= HIST_TEXT)
+        n = HIST_TEXT - 1 - s_stream_len;
+    memcpy(s_stream + s_stream_len, text, n);
+    s_stream_len += n;
+    s_stream[s_stream_len] = '\0';
+    s_ver++;
+}
+
+void ui_stream_reset(void)
+{
+    s_stream_on = 0;
+    s_stream_len = 0;
+    s_stream[0] = '\0';
+    s_ver++;
+}
+
+// ---------------------------------------------------------------------------
+// primitives
+// ---------------------------------------------------------------------------
+
+static inline u32 col_a(u32 c, u8 a)
+{
+    return (c & 0x00FFFFFFu) | ((u32)a << 24);
+}
+
+static u32 col_lerp(u32 a, u32 b, float t)
+{
+    if (t < 0)
+        t = 0;
+    if (t > 1)
+        t = 1;
+    int ar = a & 0xFF, ag = (a >> 8) & 0xFF, ab = (a >> 16) & 0xFF;
+    int br = b & 0xFF, bg = (b >> 8) & 0xFF, bb = (b >> 16) & 0xFF;
+    int r = ar + (int)((br - ar) * t);
+    int g = ag + (int)((bg - ag) * t);
+    int bl = ab + (int)((bb - ab) * t);
+    return C2D_Color32((u8)r, (u8)g, (u8)bl, 255);
+}
+
+static void rect(float x, float y, float w, float h, u32 color)
+{
+    if (w > 0 && h > 0)
+        C2D_DrawRectSolid(x, y, 0.0f, w, h, color);
+}
+
+static void circle(float cx, float cy, float r, u32 color)
+{
+    if (r > 0.2f)
+        C2D_DrawCircleSolid(cx, cy, 0.0f, r, color);
+}
+
+// Soft radial glow built from stacked translucent discs so the falloff has no
+// hard outer edge (the 3DS has no blur, only solid primitives). The per-disc
+// alpha is chosen so the accumulated alpha at the centre approaches max_alpha.
+static void soft_glow(float cx, float cy, float r, u32 color, float max_alpha)
+{
+    int steps = 20;
+    if (max_alpha > 0.9f)
+        max_alpha = 0.9f;
+    float total = -logf(1.0f - max_alpha);
+    float k = total / ((float)steps * 0.5f); // linear falloff sums to steps/2
+    for (int i = steps; i >= 1; i--) {
+        float t = (float)i / (float)steps; // 1 = outermost ring
+        int q = (int)(k * (1.0f - t) * 255.0f + 0.5f);
+        if (q > 0)
+            circle(cx, cy, r * t, col_a(color, (u8)q));
+    }
+}
+
+static void rrect(float x, float y, float w, float h, float r, u32 color)
+{
+    if (w <= 0 || h <= 0)
+        return;
+    if (r > w / 2)
+        r = w / 2;
+    if (r > h / 2)
+        r = h / 2;
+    if (r < 0.5f) {
+        rect(x, y, w, h, color);
+        return;
+    }
+    rect(x + r, y, w - 2 * r, h, color);
+    rect(x, y + r, w, h - 2 * r, color);
+    circle(x + r, y + r, r, color);
+    circle(x + w - r, y + r, r, color);
+    circle(x + r, y + h - r, r, color);
+    circle(x + w - r, y + h - r, r, color);
+}
+
+// Filled axis-aligned ellipse built from horizontal strips (citro2d has no
+// ellipse primitive; strips behave the same in the 3DS build and the preview).
+static void oval(float cx, float cy, float rx, float ry, u32 color)
+{
+    if (rx <= 0.15f || ry <= 0.15f)
+        return;
+    float step = ry < 3.0f ? 0.25f : 0.5f;
+    for (float dy = -ry + step * 0.5f; dy < ry; dy += step) {
+        float t = dy / ry;
+        float hw = rx * sqrtf(1.0f - t * t);
+        if (hw > 0.1f)
+            rect(cx - hw, cy + dy - step * 0.5f, 2.0f * hw, step + 0.02f, color);
+    }
+}
+
+// Soft drop shadow under white pills/cards (the video's floating look).
+// Draw before the pill itself; offset slightly down, two faint layers.
+static void soft_shadow(float x, float y, float w, float h, float r)
+{
+    rrect(x - 1.5f, y + 1.5f, w + 3.0f, h + 2.5f, r + 1.5f, col_a(COL_SHADOW, 9));
+    rrect(x - 0.5f, y + 1.0f, w + 1.0f, h + 1.5f, r + 0.5f, col_a(COL_SHADOW, 14));
+}
+
+static void vgradient(float x, float y, float w, float h, u32 top, u32 bottom)
+{
+    int strips = (int)(h / 3) + 1;
+    float sh = h / strips;
+    for (int i = 0; i < strips; i++) {
+        float t = (float)i / (float)(strips - 1);
+        rect(x, y + i * sh, w, sh + 0.6f, col_lerp(top, bottom, t));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// text
+// ---------------------------------------------------------------------------
+
+static u32 utf8_next(const char **ps)
+{
+    const unsigned char *s = (const unsigned char *)*ps;
+    u32 cp = *s++;
+    if (cp >= 0xF0 && s[0] && s[1] && s[2]) {
+        cp = ((cp & 7) << 18) | ((s[0] & 0x3F) << 12) | ((s[1] & 0x3F) << 6) | (s[2] & 0x3F);
+        s += 3;
+    } else if (cp >= 0xE0 && s[0] && s[1]) {
+        cp = ((cp & 0xF) << 12) | ((s[0] & 0x3F) << 6) | (s[1] & 0x3F);
+        s += 2;
+    } else if (cp >= 0xC0 && s[0]) {
+        cp = ((cp & 0x1F) << 6) | (s[0] & 0x3F);
+        s += 1;
+    }
+    *ps = (const char *)s;
+    return cp;
+}
+
+static int find_glyph(int font, u32 cp)
+{
+    for (int i = 0; i < UI_CP_COUNT; i++) {
+        if (ui_cp_table[i] == cp)
+            return ui_fonts[font].index[i];
+    }
+    return ui_fonts[font].index[31]; // '?'
+}
+
+static float text_w(int font, const char *text)
+{
+    float w = 0;
+    const char *p = text;
+    while (*p) {
+        u32 cp = utf8_next(&p);
+        if (cp == '\n')
+            continue;
+        int gi = find_glyph(font, cp);
+        w += ui_glyphs[gi].adv / 16.0f;
+    }
+    return w;
+}
+
+static float text_draw(int font, float x, float y, u32 color, float alpha, const char *text)
+{
+    // citro2d takes transparency in the tint colour's alpha channel (the third
+    // argument of C2D_PlainImageTint is the tint blend strength, not alpha).
+    int ca = (int)((color >> 24) & 0xFF);
+    int na = (int)(ca * alpha + 0.5f);
+    if (na < 0) na = 0;
+    if (na > 255) na = 255;
+    u32 tint_color = (color & 0x00FFFFFFu) | ((u32)na << 24);
+
+    float pen = x;
+    const char *p = text;
+    while (*p) {
+        u32 cp = utf8_next(&p);
+        if (cp == '\n')
+            continue;
+        int gi = find_glyph(font, cp);
+        const ui_glyph_t *g = &ui_glyphs[gi];
+        if (g->w && g->h) {
+            C2D_Image img = {&s_tex, &s_sub[gi]};
+            C2D_ImageTint tint;
+            C2D_PlainImageTint(&tint, tint_color, 1.0f);
+            C2D_DrawImageAt(img, pen + g->xoff, y + g->yoff, 0.5f, &tint, 1.0f, 1.0f);
+        }
+        pen += g->adv / 16.0f;
+    }
+    return pen - x;
+}
+
+static void text_centered(int font, float cx, float y, u32 color, float alpha, const char *text)
+{
+    float w = text_w(font, text);
+    text_draw(font, cx - w / 2, y, color, alpha, text);
+}
+
+static float font_lh(int font)
+{
+    return (float)ui_fonts[font].line_h;
+}
+
+// Word-wrap into lines[][WRAP_LINE_BYTES]; returns line count.
+#define WRAP_LINE_BYTES 200
+#define MAX_WRAP 72
+
+static int wrap_text(int font, const char *text, float maxw, char lines[][WRAP_LINE_BYTES], int max_lines)
+{
+    int n = 0;
+    const char *p = text;
+    if (!text || !*p)
+        return 0;
+    while (*p && n < max_lines) {
+        // skip leading spaces on a fresh line
+        while (*p == ' ')
+            p++;
+        if (!*p)
+            break;
+        const char *line_start = p;
+        const char *q = p;
+        const char *last_break = NULL;
+        float w = 0;
+        while (*q && *q != '\n') {
+            const char *before = q;
+            u32 cp = utf8_next(&q);
+            if (cp == ' ')
+                last_break = q;
+            float cw = ui_glyphs[find_glyph(font, cp)].adv / 16.0f;
+            if (w + cw > maxw && before > line_start) {
+                // need a break before this char
+                if (last_break && last_break > line_start) {
+                    q = last_break;
+                } else {
+                    q = before;
+                }
+                break;
+            }
+            w += cw;
+        }
+        const char *line_end = q;
+        // trim trailing spaces
+        while (line_end > line_start && line_end[-1] == ' ')
+            line_end--;
+        size_t len = (size_t)(line_end - line_start);
+        if (len >= WRAP_LINE_BYTES)
+            len = WRAP_LINE_BYTES - 1;
+        memcpy(lines[n], line_start, len);
+        lines[n][len] = '\0';
+        n++;
+        if (*q == '\n')
+            q++;
+        while (*q == ' ' && q != line_end)
+            q++;
+        if (q == p)
+            break;
+        p = q;
+    }
+    return n;
+}
+
+// ---------------------------------------------------------------------------
+// init / shutdown
+// ---------------------------------------------------------------------------
+
+// 3DS textures live in 8x8 tiles, and texels inside each tile are stored in
+// Morton (Z-order) layout, and each 16-bit LA8 texel is stored as [alpha,
+// luminance] (verified byte-for-byte against tex3ds 2.3.0 `-f la8` output).
+// C3D_TexUpload is a raw copy, so the linear [L, A] atlas from make-font.py
+// has to be swizzled (and byte-swapped) in place before the GPU can sample it.
+static inline u32 morton8(u32 x, u32 y)
+{
+    return (x & 1) | ((y & 1) << 1) | ((x & 2) << 1) | ((y & 2) << 2)
+         | ((x & 4) << 2) | ((y & 4) << 3);
+}
+
+static void swizzle_tile_la8(u8 *dst, const u8 *src, int src_stride)
+{
+    for (int y = 0; y < 8; y++) {
+        for (int x = 0; x < 8; x++) {
+            u32 d = morton8((u32)x, (u32)y);
+            dst[d * 2] = src[y * src_stride + x * 2 + 1];     // alpha
+            dst[d * 2 + 1] = src[y * src_stride + x * 2];     // luminance
+        }
+    }
+}
+
+static void swizzle_atlas_la8(u8 *dst, const u8 *src, int w, int h)
+{
+    int tiles_x = w / 8;
+    for (int ty = 0; ty < h; ty += 8) {
+        for (int tx = 0; tx < w; tx += 8) {
+            u8 *tile = dst + ((size_t)(ty / 8) * (size_t)tiles_x + (size_t)(tx / 8)) * 128;
+            swizzle_tile_la8(tile, src + ((size_t)ty * (size_t)w + (size_t)tx) * 2, w * 2);
+        }
+    }
+}
+
+void ui_set_rotation(int rot)
+{
+    rot %= 3;
+    if (rot < 0)
+        rot += 3;
+    if (rot == s_rot)
+        return;
+    s_rot = rot;
+    s_ver++; // bubble wrap width changes between landscape and portrait
+}
+
+int ui_get_rotation(void)
+{
+    return s_rot;
+}
+
+void ui_cycle_rotation(void)
+{
+    // upright -> 90 deg clockwise -> 90 deg counter-clockwise -> upright
+    ui_set_rotation(s_rot + 1);
+    FILE *f = fopen(ROT_FILE, "w");
+    if (f) {
+        fprintf(f, "%d\n", s_rot);
+        fclose(f);
+    }
+}
+
+void ui_toast(const char *text, unsigned now_ms)
+{
+    snprintf(s_toast, sizeof(s_toast), "%s", text ? text : "");
+    s_toast_until = now_ms + TOAST_MS;
+}
+
+void ui_init(void)
+{
+    // Restore the orientation chosen last session (SELECT cycles it).
+    FILE *rf = fopen(ROT_FILE, "r");
+    if (rf) {
+        int r = 0;
+        if (fscanf(rf, "%d", &r) == 1 && r >= 0 && r <= 2)
+            s_rot = r;
+        fclose(rf);
+    }
+
+    C3D_Init(C3D_DEFAULT_CMDBUF_SIZE);
+    C2D_Init(C2D_DEFAULT_MAX_OBJECTS);
+    C2D_Prepare();
+
+    C3D_TexInit(&s_tex, UI_ATLAS_W, UI_ATLAS_H, GPU_LA8);
+    C3D_TexUpload(&s_tex, ui_atlas_la8);
+    swizzle_atlas_la8((u8 *)s_tex.data, ui_atlas_la8, UI_ATLAS_W, UI_ATLAS_H);
+    C3D_TexFlush(&s_tex);
+    C3D_TexSetFilter(&s_tex, GPU_LINEAR, GPU_LINEAR);
+    C3D_TexSetWrap(&s_tex, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
+    for (int i = 0; i < UI_GLYPH_COUNT; i++) {
+        const ui_glyph_t *g = &ui_glyphs[i];
+        s_sub[i].width = g->w;
+        s_sub[i].height = g->h;
+        s_sub[i].left = (float)g->x / (float)UI_ATLAS_W;
+        // citro2d/tex3ds use bottom-up v coordinates: a subtexture with
+        // top < bottom is interpreted as rotated 90 degrees CCW by
+        // Tex3DS_SubTextureRotated(), so top must be the larger value.
+        s_sub[i].top = (float)(UI_ATLAS_H - g->y) / (float)UI_ATLAS_H;
+        s_sub[i].right = (float)(g->x + g->w) / (float)UI_ATLAS_W;
+        s_sub[i].bottom = (float)(UI_ATLAS_H - (g->y + g->h)) / (float)UI_ATLAS_H;
+    }
+
+    // Muse squiggle mark: same LA8 + swizzle path as the glyph atlas.
+    C3D_TexInit(&s_logo_tex, UI_LOGO_SIZE, UI_LOGO_SIZE, GPU_LA8);
+    C3D_TexUpload(&s_logo_tex, ui_logo_la8);
+    swizzle_atlas_la8((u8 *)s_logo_tex.data, ui_logo_la8, UI_LOGO_SIZE, UI_LOGO_SIZE);
+    C3D_TexFlush(&s_logo_tex);
+    C3D_TexSetFilter(&s_logo_tex, GPU_LINEAR, GPU_LINEAR);
+    C3D_TexSetWrap(&s_logo_tex, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
+    s_logo_sub.width = UI_LOGO_SIZE;
+    s_logo_sub.height = UI_LOGO_SIZE;
+    s_logo_sub.left = 0.0f;
+    s_logo_sub.top = 1.0f;
+    s_logo_sub.right = 1.0f;
+    s_logo_sub.bottom = 0.0f;
+    s_logo_img.tex = &s_logo_tex;
+    s_logo_img.subtex = &s_logo_sub;
+
+    s_top = C2D_CreateScreenTarget(GFX_TOP, GFX_LEFT);
+    s_bottom = C2D_CreateScreenTarget(GFX_BOTTOM, GFX_LEFT);
+}
+
+void ui_shutdown(void)
+{
+    C3D_TexDelete(&s_logo_tex);
+    C3D_TexDelete(&s_tex);
+    C2D_Fini();
+    C3D_Fini();
+}
+
+// ---------------------------------------------------------------------------
+// top screen
+// ---------------------------------------------------------------------------
+
+// Round white pill with the Muse squiggle mark in official logo blue (#0082FB),
+// mirroring the app's floating header buttons.
+static void draw_logo_pill(float cx, float cy, float r)
+{
+    soft_shadow(cx - r, cy - r, 2 * r, 2 * r, r);
+    circle(cx, cy, r, COL_SURFACE);
+    float mw = r * 1.32f; // mark width (mask is square, mark is vertically centred)
+    C2D_ImageTint tint;
+    C2D_PlainImageTint(&tint, COL_LOGO, 1.0f);
+    float sc = mw / (float)UI_LOGO_SIZE;
+    C2D_DrawImageAt(s_logo_img, cx - mw * 0.5f, cy - mw * 0.5f, 0.45f, &tint, sc, sc);
+}
+
+// ---------------------------------------------------------------------------
+// Jolly: Muse's default avatar/mascot. A small cream, furry yeti-like
+// creature: domed fuzzy hood, smooth oval face, two black bead eyes, rosy
+// cheeks, tiny smile, stubby arms and feet. Drawn from citro2d primitives (no
+// texture) so it stays crisp at every size and can blink, bob and wave.
+// Colours sampled from Meta's official Jolly renders.
+// ---------------------------------------------------------------------------
+#define COL_JOLLY_FUR C2D_Color32(0xF4, 0xEA, 0xD9, 255)     // warm cream fur
+#define COL_JOLLY_FUR_HI C2D_Color32(0xFC, 0xF6, 0xEC, 255)  // belly highlight
+#define COL_JOLLY_FUR_SH C2D_Color32(0xE3, 0xD3, 0xBB, 255)  // fur shadow / outline
+#define COL_JOLLY_RIM C2D_Color32(0xE9, 0xDA, 0xC4, 255)     // hood rim around the face
+#define COL_JOLLY_FACE C2D_Color32(0xF8, 0xE8, 0xDC, 255)    // smooth face
+#define COL_JOLLY_FACE_SH C2D_Color32(0xEE, 0xD9, 0xCB, 255) // hood shadow on the face
+#define COL_JOLLY_CHEEK C2D_Color32(0xF2, 0xB3, 0xAD, 255)   // rosy cheeks
+#define COL_JOLLY_EYE C2D_Color32(0x1C, 0x16, 0x14, 255)     // black bead eyes
+#define COL_JOLLY_FOOT C2D_Color32(0xEA, 0xDB, 0xC5, 255)    // stubby feet
+
+// Round-capped segment ("sausage") for Jolly's arms.
+static void capsule(float x0, float y0, float x1, float y1, float r, u32 color)
+{
+    float dx = x1 - x0, dy = y1 - y0;
+    float len = sqrtf(dx * dx + dy * dy);
+    int n = (int)(len / (r * 0.3f)) + 1;
+    if (n > 48)
+        n = 48;
+    for (int i = 0; i <= n; i++) {
+        float t = (float)i / (float)n;
+        circle(x0 + dx * t, y0 + dy * t, r, color);
+    }
+}
+
+// Eyes are shut for ~150 ms every 3.4 s.
+static int jolly_blink(unsigned now_ms)
+{
+    return (now_ms % 3400u) < 150u;
+}
+
+// Small curved smile centred on (cx, cy): ends up at cy, middle at cy + depth.
+static void jolly_smile(float cx, float cy, float half_w, float depth, float r, u32 color)
+{
+    if (r < 0.42f)
+        r = 0.42f;
+    int n = 14;
+    for (int i = 0; i <= n; i++) {
+        float s = -1.0f + 2.0f * (float)i / (float)n;
+        circle(cx + s * half_w, cy + (1.0f - s * s) * depth, r, color);
+    }
+}
+
+// Full-body Jolly standing centred on (cx, cy) with total height h.
+// Proportions measured from Meta's official render: body width ~0.5h, face
+// oval ~0.34h wide, eyes slightly above the face centre, cheeks just outside.
+// wave: right arm waves hello (idle); thinking: bouncy + soft blue halo.
+static void draw_jolly(float cx, float cy, float h, unsigned now_ms, int thinking, int wave)
+{
+    float t = (float)now_ms * 0.001f;
+    int blink = jolly_blink(now_ms);
+
+    // ground shadow stays put while the body bobs
+    oval(cx, cy + h * 0.485f, h * 0.215f, h * 0.030f, col_a(COL_SHADOW, 24));
+
+    if (thinking) {
+        float pulse = 0.5f + 0.5f * sinf(t * 4.6f);
+        soft_glow(cx, cy, h * 0.80f, COL_ACCENT2, 0.14f + 0.12f * pulse);
+    }
+
+    float y0 = cy - h * 0.5f + (thinking ? sinf(t * 4.6f) * h * 0.022f : sinf(t * 2.1f) * h * 0.012f);
+
+    // arms (behind the body): short fuzzy nubs
+    float ar = h * 0.055f;
+    for (int side = -1; side <= 1; side += 2) {
+        float sx = cx + side * h * 0.205f, sy = y0 + h * 0.43f;
+        float hx, hy;
+        if (side > 0 && wave) {
+            float a = 0.90f + 0.22f * sinf(t * 5.2f); // radians above horizontal
+            hx = sx + cosf(a) * h * 0.185f;
+            hy = sy - sinf(a) * h * 0.185f;
+        } else {
+            hx = sx + side * h * 0.065f;
+            hy = sy + h * 0.135f;
+        }
+        capsule(sx, sy, hx, hy, ar + h * 0.014f, COL_JOLLY_FUR_SH);
+        capsule(sx, sy, hx, hy, ar, COL_JOLLY_FUR);
+    }
+
+    // stubby feet
+    for (int side = -1; side <= 1; side += 2) {
+        float fx = cx + side * h * 0.080f;
+        rrect(fx - h * 0.078f, y0 + h * 0.865f, h * 0.156f, h * 0.130f, h * 0.060f, COL_JOLLY_FUR_SH);
+        rrect(fx - h * 0.067f, y0 + h * 0.875f, h * 0.134f, h * 0.110f, h * 0.050f, COL_JOLLY_FOOT);
+    }
+
+    // body: domed hood + capsule belly (0.50h wide), outline then fur
+    float o = h * 0.016f;
+    circle(cx, y0 + h * 0.250f, h * 0.250f + o, COL_JOLLY_FUR_SH);
+    rrect(cx - h * 0.250f - o, y0 + h * 0.20f, h * 0.50f + 2 * o, h * 0.66f + o, h * 0.24f + o, COL_JOLLY_FUR_SH);
+    circle(cx, y0 + h * 0.250f, h * 0.250f, COL_JOLLY_FUR);
+    rrect(cx - h * 0.250f, y0 + h * 0.20f, h * 0.50f, h * 0.66f, h * 0.24f, COL_JOLLY_FUR);
+    // soft belly light + lower shade
+    oval(cx, y0 + h * 0.55f, h * 0.135f, h * 0.150f, col_a(COL_JOLLY_FUR_HI, 80));
+    oval(cx, y0 + h * 0.78f, h * 0.165f, h * 0.065f, col_a(COL_JOLLY_FUR_SH, 55));
+
+    // face: hood rim, shadow crescent, smooth face
+    float fy = y0 + h * 0.222f;
+    oval(cx, fy, h * 0.200f, h * 0.160f, COL_JOLLY_RIM);
+    oval(cx, fy, h * 0.175f, h * 0.138f, COL_JOLLY_FACE_SH);
+    oval(cx, fy + h * 0.012f, h * 0.170f, h * 0.132f, COL_JOLLY_FACE);
+
+    // rosy cheeks (two soft layers each)
+    for (int side = -1; side <= 1; side += 2) {
+        float chx = cx + side * h * 0.106f, chy = y0 + h * 0.258f;
+        circle(chx, chy, h * 0.040f, col_a(COL_JOLLY_CHEEK, 100));
+        circle(chx, chy, h * 0.025f, col_a(COL_JOLLY_CHEEK, 95));
+    }
+
+    // eyes
+    for (int side = -1; side <= 1; side += 2) {
+        float ex = cx + side * h * 0.078f, ey = y0 + h * 0.202f;
+        if (blink) {
+            oval(ex, ey + h * 0.010f, h * 0.023f, h * 0.006f, COL_JOLLY_EYE);
+        } else {
+            oval(ex, ey, h * 0.021f, h * 0.027f, COL_JOLLY_EYE);
+        }
+    }
+
+    // tiny smile
+    jolly_smile(cx, y0 + h * 0.245f, h * 0.032f, h * 0.018f, h * 0.0075f, COL_JOLLY_EYE);
+}
+
+// Round header avatar: Jolly's face badge (fur ball + face).
+static void draw_jolly_face(float cx, float cy, float r, unsigned now_ms)
+{
+    int blink = jolly_blink(now_ms);
+    soft_shadow(cx - r, cy - r, 2 * r, 2 * r, r);
+    circle(cx, cy, r, COL_JOLLY_FUR_SH);
+    circle(cx, cy - r * 0.035f, r * 0.96f, COL_JOLLY_FUR);
+
+    float fy = cy + r * 0.06f;
+    oval(cx, fy, r * 0.76f, r * 0.66f, COL_JOLLY_RIM);
+    oval(cx, fy, r * 0.69f, r * 0.59f, COL_JOLLY_FACE_SH);
+    oval(cx, fy + r * 0.05f, r * 0.675f, r * 0.565f, COL_JOLLY_FACE);
+
+    for (int side = -1; side <= 1; side += 2) {
+        float chx = cx + side * r * 0.41f, chy = cy + r * 0.20f;
+        circle(chx, chy, r * 0.16f, col_a(COL_JOLLY_CHEEK, 100));
+        circle(chx, chy, r * 0.10f, col_a(COL_JOLLY_CHEEK, 95));
+    }
+    for (int side = -1; side <= 1; side += 2) {
+        float ex = cx + side * r * 0.27f, ey = cy + r * 0.03f;
+        if (blink) {
+            oval(ex, ey + r * 0.05f, r * 0.105f, r * 0.028f, COL_JOLLY_EYE);
+        } else {
+            oval(ex, ey, r * 0.092f, r * 0.115f, COL_JOLLY_EYE);
+            circle(ex - r * 0.032f, ey - r * 0.045f, r * 0.034f, col_a(COL_WHITE, 240));
+        }
+    }
+    jolly_smile(cx, cy + r * 0.185f, r * 0.150f, r * 0.095f, r * 0.046f, COL_JOLLY_EYE);
+}
+
+static void draw_status_pill(const ui_state_t *st, unsigned now_ms)
+{
+    const char *label;
+    u32 dot;
+    if (st->recording) {
+        label = "Listening";
+        dot = COL_RED;
+    } else if (st->signin_active) {
+        label = "Sign in";
+        dot = COL_ACCENT;
+    } else if (st->connected && st->status == MUSE_STATUS_THINKING) {
+        label = "Thinking";
+        dot = COL_AMBER;
+    } else if (st->connected) {
+        label = "Online";
+        dot = COL_GREEN;
+    } else if (st->status == MUSE_STATUS_CONNECTING || st->status == MUSE_STATUS_SIGNING_IN) {
+        label = "Connecting";
+        dot = COL_ACCENT;
+    } else {
+        label = "Offline";
+        dot = COL_RED;
+    }
+    float tw = text_w(F_BOLD, label);
+    float w = tw + 34, h = 30;
+    float x = top_w() - (ui_portrait() ? 10.0f : 14.0f) - w;
+    float y = ui_portrait() ? 12.0f : 15.0f;
+    soft_shadow(x, y, w, h, 15);
+    rrect(x, y, w, h, 15, COL_SURFACE);
+    float pulse = 0.65f + 0.35f * sinf((float)now_ms / 260.0f);
+    circle(x + 14, y + h / 2, 3.4f, dot);
+    if (st->recording || st->status == MUSE_STATUS_THINKING ||
+        st->status == MUSE_STATUS_CONNECTING || st->signin_active)
+        circle(x + 14, y + h / 2, 6.0f, col_a(dot, (u8)(60 * pulse)));
+    text_draw(F_BOLD, x + 24, y + (h - font_lh(F_BOLD)) / 2 + 0.5f, COL_TEXT, 1.0f, label);
+}
+
+// Status line shown under "Muse" in the header card (app style: "is responding…").
+static const char *status_subtitle(const ui_state_t *st)
+{
+    if (st->recording)
+        return "listening\xE2\x80\xA6";
+    if (st->signin_active)
+        return "Waiting for sign-in\xE2\x80\xA6";
+    if (st->connected && st->status == MUSE_STATUS_THINKING)
+        return "is responding\xE2\x80\xA6";
+    if (st->connected)
+        return "online";
+    if (st->status == MUSE_STATUS_CONNECTING || st->status == MUSE_STATUS_SIGNING_IN)
+        return "connecting\xE2\x80\xA6";
+    return "offline";
+}
+
+static void draw_top_header(const ui_state_t *st, unsigned now_ms)
+{
+    const char *sub = status_subtitle(st);
+    float W = top_w();
+    float mw = text_w(F_HEAD, "Muse");
+    float sw = text_w(F_SMALL, sub);
+    // +60 keeps the subtitle clear of the rounded bottom corners.
+    float w = (sw > mw ? sw : mw) + 60;
+    if (w < 110)
+        w = 110;
+
+    if (ui_portrait()) {
+        // Narrow portrait header: logo pill and status pill share the top row,
+        // the "Muse" card sits centred underneath with Jolly's face on its rim.
+        draw_logo_pill(26, 27, 15);
+        draw_status_pill(st, now_ms);
+        if (w > W - 16)
+            w = W - 16;
+        float h = 56;
+        float x = (W - w) / 2, y = 52;
+        soft_shadow(x, y, w, h, 18);
+        rrect(x, y, w, h, 18, COL_SURFACE);
+        draw_jolly_face(W / 2, 50, 15, now_ms);
+        text_centered(F_HEAD, W / 2, 63, COL_TEXT, 1.0f, "Muse");
+        text_centered(F_SMALL, W / 2, 86, COL_DIM, 1.0f, sub);
+        return;
+    }
+
+    // Landscape: logo pill left, avatar card centre, status pill right.
+    draw_logo_pill(31, 30, 17);
+    float h = 56;
+    float x = (W - w) / 2, y = 24;
+    soft_shadow(x, y, w, h, 18);
+    rrect(x, y, w, h, 18, COL_SURFACE);
+    draw_jolly_face(W / 2, 22, 15, now_ms);
+    text_centered(F_HEAD, W / 2, 35, COL_TEXT, 1.0f, "Muse");
+    text_centered(F_SMALL, W / 2, 58, COL_DIM, 1.0f, sub);
+    draw_status_pill(st, now_ms);
+}
+
+static void draw_qr(float x, float y, float size, const char *url)
+{
+    static uint8_t buf[2048];
+    QRCode qr;
+    int version = 2;
+    for (; version <= 8; version++) {
+        if (qrcode_initText(&qr, buf, (uint8_t)version, ECC_LOW, url) == 0)
+            break;
+    }
+    if (version > 8)
+        return;
+    int n = qr.size;
+    float scale = floorf(size / (float)n);
+    if (scale < 1)
+        scale = 1;
+    float qw = scale * n;
+    float ox = x + (size - qw) / 2;
+    float oy = y + (size - qw) / 2;
+    for (int my = 0; my < n; my++) {
+        for (int mx = 0; mx < n; mx++) {
+            if (qrcode_getModule(&qr, (uint8_t)mx, (uint8_t)my))
+                rect(ox + mx * scale, oy + my * scale, scale + 0.4f, scale + 0.4f, COL_INK);
+        }
+    }
+}
+
+static void draw_top_signin(const ui_state_t *st, unsigned now_ms)
+{
+    (void)now_ms;
+    const char *steps[3] = {
+        "1  Open muse.ai and sign in.",
+        "2  DevTools \xE2\x86\x92 Application \xE2\x86\x92 Cookies \xE2\x86\x92 hatch_sess.",
+        ui_portrait() ? "3  Paste the cookie below." : "3  Paste the cookie on the right.",
+    };
+    char lines[MAX_WRAP][WRAP_LINE_BYTES];
+    const char *url = st->signin_url[0] ? st->signin_url : "http://127.0.0.1:8080/";
+    // host:port under the code
+    const char *short_url = url;
+    if (strncmp(short_url, "http://", 7) == 0)
+        short_url += 7;
+    char shown[64];
+    snprintf(shown, sizeof(shown), "%.63s", short_url);
+    size_t sl = strlen(shown);
+    if (sl > 0 && shown[sl - 1] == '/')
+        shown[sl - 1] = '\0';
+
+    if (ui_portrait()) {
+        // Portrait: centred heading, steps wrapped to the narrow width, then
+        // the QR card and a short footer.
+        float W = top_w();
+        text_centered(F_HEAD, W / 2, 112, COL_TEXT, 1.0f, "Sign in on your phone");
+        float y = 142;
+        for (int s = 0; s < 3; s++) {
+            int n = wrap_text(F_BODY, steps[s], W - 32, lines, 4);
+            for (int i = 0; i < n; i++) {
+                text_draw(F_BODY, 16, y, COL_TEXT, 0.86f, lines[i]);
+                y += font_lh(F_BODY);
+            }
+            y += 4;
+        }
+
+        // white card doubles as the QR quiet zone
+        float cw = 164, ch = 132;
+        float cx = (W - cw) / 2, cy = 240;
+        soft_shadow(cx, cy, cw, ch, 18);
+        rrect(cx, cy, cw, ch, 18, COL_SURFACE);
+        draw_qr(cx + (cw - 100) / 2, cy + 5, 100, url);
+        text_centered(F_BOLD, cx + cw / 2, cy + ch - 22, COL_INK, 1.0f, shown);
+
+        text_centered(F_SMALL, W / 2, 378, COL_DIM2, 1.0f,
+                      "Same Wi-Fi \xE2\x80\xA2 stored only on its SD card");
+        return;
+    }
+
+    // Landscape: left column with heading + steps, QR card on the right.
+    text_draw(F_HEAD, 16, 88, COL_TEXT, 1.0f, "Sign in on your phone");
+    float y = 116;
+    for (int s = 0; s < 3; s++) {
+        int n = wrap_text(F_BODY, steps[s], 198, lines, 4);
+        for (int i = 0; i < n; i++) {
+            text_draw(F_BODY, 16, y, COL_TEXT, 0.86f, lines[i]);
+            y += font_lh(F_BODY);
+        }
+        y += 4;
+    }
+
+    // right card with QR code (white card doubles as the quiet zone).
+    // Starts below the header card so the two never collide.
+    float cx = 222, cy = 84, cw = 164, ch = 134;
+    soft_shadow(cx, cy, cw, ch, 18);
+    rrect(cx, cy, cw, ch, 18, COL_SURFACE);
+    draw_qr(cx + (cw - 106) / 2, cy + 6, 106, url);
+    text_centered(F_BOLD, cx + cw / 2, cy + ch - 22, COL_INK, 1.0f, shown);
+
+    text_centered(F_SMALL, TOP_W / 2, 222, COL_DIM2, 1.0f,
+                  "Same Wi-Fi as your 3DS \xE2\x80\xA2 stored only on its SD card");
+}
+
+static void draw_top_home(const ui_state_t *st, unsigned now_ms)
+{
+    int thinking = st->connected && st->status == MUSE_STATUS_THINKING;
+    int active = thinking || st->recording;
+    int pt = ui_portrait();
+    float cx = top_w() / 2;
+    // Portrait has the full 400 px height: bigger Jolly, text block below it.
+    draw_jolly(cx, pt ? 208.0f : 121.0f, pt ? 100.0f : 74.0f, now_ms, active, !active);
+
+    text_centered(F_TITLE, cx, pt ? 272.0f : 164.0f, COL_TEXT, 1.0f, "Muse");
+
+    if (st->error[0] && !st->connected) {
+        char lines[MAX_WRAP][WRAP_LINE_BYTES];
+        int n = wrap_text(F_BODY, st->error, pt ? 216.0f : 300.0f, lines, pt ? 3 : 2);
+        float y = pt ? 310.0f : 196.0f;
+        for (int i = 0; i < n; i++) {
+            text_centered(F_BODY, cx, y, COL_ERROR, 1.0f, lines[i]);
+            y += font_lh(F_BODY) + 1;
+        }
+    } else {
+        text_centered(F_SMALL, cx, pt ? 310.0f : 196.0f, COL_DIM, 1.0f, "for Nintendo 3DS");
+
+        const char *hint = NULL;
+        if (st->recording)
+            hint = "Release to send  \xE2\x80\xA2  up to 15 s";
+        else if (st->connected && !thinking)
+            hint = pt ? (st->autorotate ? "Hold L/R to talk  \xE2\x80\xA2  Auto-rotate"
+                                        : "Hold L/R to talk  \xE2\x80\xA2  SELECT rotates")
+                      : (st->autorotate ? "Press A to type  \xE2\x80\xA2  Hold L/R to talk  \xE2\x80\xA2  Auto-rotate"
+                                        : "Press A to type  \xE2\x80\xA2  Hold L/R to talk  \xE2\x80\xA2  SELECT rotates");
+        else if (!st->connected && st->status == MUSE_STATUS_CONNECTING)
+            hint = "Hang tight, this takes a few seconds";
+        else if (!st->connected && st->have_cookie)
+            hint = "Press X to reconnect";
+        else if (!st->connected)
+            hint = "Press A to sign in";
+        if (hint)
+            text_centered(F_SMALL, cx, pt ? 336.0f : 216.0f, COL_DIM2, 1.0f, hint);
+    }
+}
+
+// Turn the whole scene by 90 degrees with the citro2d view matrix: the UI is
+// drawn in a portrait canvas (240 wide) and rotated onto the physical
+// landscape screen. For ROT_CW the content is turned counter-clockwise on the
+// device's own screen, so it reads upright when the console is held turned
+// clockwise. Portrait (p,q) maps to screen (x,y) as:
+//   ROT_CW : x = q,           y = screen_h - p
+//   ROT_CCW: x = screen_w - q, y = p
+#define HALF_PI 1.57079633f
+static void apply_view(int screen_w, int screen_h)
+{
+    C2D_ViewReset();
+    if (s_rot == ROT_CW) {
+        C2D_ViewTranslate(0.0f, (float)screen_h);
+        C2D_ViewRotate(-HALF_PI);
+    } else if (s_rot == ROT_CCW) {
+        C2D_ViewTranslate((float)screen_w, 0.0f);
+        C2D_ViewRotate(HALF_PI);
+    }
+}
+
+static void draw_top(const ui_state_t *st, unsigned now_ms)
+{
+    C2D_TargetClear(s_top, COL_BG_TOP2);
+    C2D_SceneBegin(s_top);
+    apply_view(TOP_W, TOP_H);
+    vgradient(0, 0, top_w(), top_h(), COL_BG_TOP, COL_BG_TOP2);
+
+    draw_top_header(st, now_ms);
+    if (st->signin_active)
+        draw_top_signin(st, now_ms);
+    else
+        draw_top_home(st, now_ms);
+}
+
+// ---------------------------------------------------------------------------
+// bottom screen: chat
+// ---------------------------------------------------------------------------
+
+#define BUBBLE_PADX 11.0f
+#define BUBBLE_PADY 8.0f
+#define BUBBLE_R 16.0f
+#define MSG_GAP 5.0f
+
+static float bubble_text_width(int role)
+{
+    (void)role;
+    // landscape: 232 px of text; portrait (240 wide): 196 px
+    return bot_w() - (ui_portrait() ? 44.0f : 88.0f);
+}
+
+static float measure_bubble(int role, const char *text, int *out_lines, char lines[][WRAP_LINE_BYTES])
+{
+    int n = wrap_text(F_BODY, text, bubble_text_width(role), lines, MAX_WRAP);
+    if (out_lines)
+        *out_lines = n;
+    float lh = font_lh(F_BODY);
+    return n * lh + 2 * BUBBLE_PADY;
+}
+
+static void ui_layout(void)
+{
+    if (s_layout_ver == s_ver)
+        return;
+    s_layout_ver = s_ver;
+    char lines[MAX_WRAP][WRAP_LINE_BYTES];
+    float total = 0;
+    for (int i = 0; i < s_hist_n; i++) {
+        s_msg_h[i] = measure_bubble(s_hist_role[i], s_hist[i], NULL, lines) + MSG_GAP;
+        total += s_msg_h[i];
+    }
+    if (s_stream_on) {
+        if (s_stream_len > 0) {
+            s_stream_h = measure_bubble(1, s_stream, NULL, lines) + MSG_GAP;
+        } else if (s_stream_waiting) {
+            s_stream_h = 30 + MSG_GAP;
+        } else {
+            s_stream_h = 0;
+        }
+        total += s_stream_h;
+    } else {
+        s_stream_h = 0;
+    }
+    if (s_rec_on) {
+        s_rec_h = 34.0f + MSG_GAP;
+        total += s_rec_h;
+    } else {
+        s_rec_h = 0;
+    }
+    s_total_h = total;
+    s_scroll_max = total > chat_view_h() ? total - chat_view_h() + 6 : 0;
+    if (s_scroll_up > s_scroll_max)
+        s_scroll_up = s_scroll_max;
+}
+
+static void draw_bubble(int role, const char *text, float top)
+{
+    char lines[MAX_WRAP][WRAP_LINE_BYTES];
+    int n;
+    float bh = measure_bubble(role, text, &n, lines);
+    float lh = font_lh(F_BODY);
+    float max_line = 0;
+    for (int i = 0; i < n; i++) {
+        float lw = text_w(F_BODY, lines[i]);
+        if (lw > max_line)
+            max_line = lw;
+    }
+    float w = max_line + 2 * BUBBLE_PADX + 2;
+    float x;
+    u32 bg;
+    if (role == 0) {
+        // user: right-aligned pale Muse blue bubble, dark text (app style)
+        x = bot_w() - 10 - w;
+        bg = COL_USER;
+    } else {
+        // Muse: left-aligned light gray bubble, no avatar or label (app style)
+        x = 10;
+        bg = COL_BUBBLE;
+    }
+    rrect(x, top, w, bh, BUBBLE_R, bg);
+    float ty = top + BUBBLE_PADY;
+    for (int i = 0; i < n; i++) {
+        text_draw(F_BODY, x + BUBBLE_PADX, ty, COL_TEXT, 1.0f, lines[i]);
+        ty += lh;
+    }
+}
+
+static void draw_typing_bubble(float top, unsigned now_ms)
+{
+    float x = 10;
+    float w = 52, h = 30;
+    rrect(x, top, w, h, 15, COL_BUBBLE);
+    for (int i = 0; i < 3; i++) {
+        float ph = sinf((float)now_ms / 180.0f - i * 0.9f);
+        u8 al = (u8)(80 + 130 * (ph * 0.5f + 0.5f));
+        circle(x + 16 + i * 10, top + h / 2, 3.0f, col_a(COL_DIM2, al));
+    }
+}
+
+// Live push-to-talk indicator on the user side of the chat: pulsing red dot,
+// "Listening" with animated dots, level bars and the elapsed time. It is
+// transient (not in the history) and becomes the "Voice note" bubble on
+// release.
+static void draw_recording_bubble(float top, unsigned now_ms)
+{
+    float w = 162, h = 34;
+    float x = bot_w() - 10 - w;
+    rrect(x, top, w, h, 17, COL_USER);
+
+    float pulse = 0.5f + 0.5f * sinf((float)now_ms / 220.0f);
+    circle(x + 16, top + h / 2, 7.0f, col_a(COL_RED, (u8)(45 + 55 * pulse)));
+    circle(x + 16, top + h / 2, 4.0f, COL_RED);
+
+    text_draw(F_BOLD, x + 27, top + (h - font_lh(F_BOLD)) / 2 + 0.5f, COL_TEXT, 1.0f, "Listening");
+    float dx = x + 27 + text_w(F_BOLD, "Listening") + 4;
+    for (int i = 0; i < 3; i++) {
+        float ph = sinf((float)now_ms / 200.0f - i * 0.8f);
+        u8 al = (u8)(80 + 150 * (ph * 0.5f + 0.5f));
+        circle(dx + i * 6, top + h / 2, 2.0f, col_a(COL_TEXT, al));
+    }
+
+    float bx = x + 106, cy = top + h / 2;
+    for (int i = 0; i < 4; i++) {
+        float wig = 0.25f + 0.25f * sinf((float)now_ms / 150.0f + i * 1.3f);
+        float lv = s_rec_level * (0.75f + 0.25f * wig) + wig * 0.3f;
+        if (lv > 1.0f)
+            lv = 1.0f;
+        float bh = 4.0f + lv * 14.0f;
+        rrect(bx + i * 6.0f, cy - bh / 2, 3.5f, bh, 1.75f, COL_ACCENT_DEEP);
+    }
+
+    char label[16];
+    unsigned secs = s_rec_ms / 1000u;
+    if (secs > 99)
+        secs = 99;
+    snprintf(label, sizeof(label), "%u:%02u", secs / 60u, secs % 60u);
+    float tw = text_w(F_SMALL, label);
+    text_draw(F_SMALL, x + w - tw - 10, top + (h - font_lh(F_SMALL)) / 2, COL_DIM, 1.0f, label);
+}
+
+static void draw_input_bar(const ui_state_t *st, unsigned now_ms)
+{
+    float px = 8, py = chat_view_h() + 2, pw = bot_w() - 16, ph = 30;
+
+    // floating white input pill with soft shadow
+    soft_shadow(px, py, pw, ph, 15);
+    rrect(px, py, pw, ph, 15, COL_SURFACE);
+
+    if (st->recording) {
+        // live recording pill: pulsing red dot, "Listening…", release hint
+        float pulse = 0.5f + 0.5f * sinf((float)now_ms / 220.0f);
+        circle(px + 17, py + ph / 2, 7.5f, col_a(COL_RED, (u8)(50 + 50 * pulse)));
+        circle(px + 17, py + ph / 2, 4.2f, COL_RED);
+        text_draw(F_BODY, px + 34, py + (ph - font_lh(F_BODY)) / 2, COL_TEXT, 1.0f,
+                  "Listening\xE2\x80\xA6");
+        float rw = text_w(F_SMALL, "Release to send");
+        text_draw(F_SMALL, px + pw - rw - 12, py + (ph - font_lh(F_SMALL)) / 2, COL_DIM, 1.0f,
+                  "Release to send");
+        return;
+    }
+
+    const char *hint;
+    u32 hint_col;
+    if (st->signin_active) {
+        hint = "Waiting for sign-in\xE2\x80\xA6";
+        hint_col = COL_DIM;
+    } else if (!st->connected) {
+        hint = st->have_cookie ? "Offline \xE2\x80\x94 X to reconnect" : "Press A to sign in";
+        hint_col = COL_DIM;
+    } else {
+        hint = "Message"; // placeholder, like the app's input pill
+        hint_col = COL_DIM2;
+    }
+
+    // key badge (neutral circle with dark "A")
+    circle(px + 17, py + ph / 2, 9.5f, COL_SURFACE2);
+    float kw = text_w(F_BOLD, "A");
+    text_draw(F_BOLD, px + 17 - kw / 2, py + ph / 2 - font_lh(F_BOLD) / 2 + 0.5f, COL_TEXT, 1.0f, "A");
+    text_draw(F_BODY, px + 34, py + (ph - font_lh(F_BODY)) / 2, hint_col, 1.0f, hint);
+
+    if (st->connected) {
+        float tw = text_w(F_SMALL, "Hold L/R to talk");
+        text_draw(F_SMALL, px + pw - tw - 12, py + (ph - font_lh(F_SMALL)) / 2, COL_DIM2, 1.0f,
+                  "Hold L/R to talk");
+    }
+}
+
+static void draw_newest_chip(unsigned now_ms)
+{
+    (void)now_ms;
+    float w = 82, h = 22;
+    float x = bot_w() - w - 10, y = 8;
+    soft_shadow(x, y, w, h, 11);
+    rrect(x, y, w, h, 11, COL_SURFACE);
+    text_centered(F_BOLD, x + w / 2, y + (h - font_lh(F_BOLD)) / 2 + 0.5f, COL_TEXT, 1.0f, "Newest \xE2\x96\xBC");
+}
+
+static void draw_empty_state(const ui_state_t *st, unsigned now_ms)
+{
+    int pt = ui_portrait();
+    float cx = bot_w() / 2;
+    int thinking = st->connected && st->status == MUSE_STATUS_THINKING;
+    draw_jolly(cx, pt ? 108.0f : 87.0f, pt ? 56.0f : 48.0f, now_ms, thinking, !thinking);
+
+    const char *title;
+    const char *sub;
+    u32 sub_col = COL_DIM2;
+    if (st->signin_active) {
+        title = "Waiting for sign-in";
+        sub = "Scan the QR code on the top screen";
+    } else if (st->connected) {
+        title = "Say hi to Muse";
+        sub = "Press A to type, hold L/R to talk";
+    } else if (st->status == MUSE_STATUS_CONNECTING) {
+        title = "Connecting";
+        sub = "Hang tight, this takes a few seconds";
+    } else if (st->error[0]) {
+        title = "Offline";
+        sub = "Check the message on the top screen";
+    } else {
+        title = "Offline";
+        sub = st->have_cookie ? "Press X to reconnect" : "Press A to sign in";
+    }
+    text_centered(F_HEAD, cx, pt ? 154.0f : 122.0f, COL_TEXT, 1.0f, title);
+    text_centered(F_SMALL, cx, pt ? 184.0f : 152.0f, sub_col, 1.0f, sub);
+}
+
+// Dark snackbar floating just above the input bar; fades out at the end.
+static void draw_toast(unsigned now_ms)
+{
+    if (!s_toast[0])
+        return;
+    int32_t left = (int32_t)(s_toast_until - now_ms);
+    if (left <= 0) {
+        s_toast[0] = '\0';
+        return;
+    }
+    u8 a = 255;
+    if (left < 350)
+        a = (u8)(255 * left / 350);
+    float tw = text_w(F_BODY, s_toast);
+    float w = tw + 28, h = 28;
+    float x = (bot_w() - w) / 2;
+    float y = chat_view_h() - h - 4;
+    soft_shadow(x, y, w, h, 14);
+    rrect(x, y, w, h, 14, col_a(COL_INK, (u8)(236 * a / 255)));
+    text_draw(F_BODY, x + 14, y + (h - font_lh(F_BODY)) / 2, col_a(COL_WHITE, a), 1.0f, s_toast);
+}
+
+static void draw_bottom(const ui_state_t *st, unsigned now_ms)
+{
+    C2D_TargetClear(s_bottom, COL_BG_BOT);
+    C2D_SceneBegin(s_bottom);
+    apply_view(BOT_W, BOT_H);
+    rect(0, 0, bot_w(), bot_h(), COL_BG_BOT);
+
+    ui_layout();
+
+    float view_h = chat_view_h();
+    float y;
+    if (s_total_h <= view_h - 6)
+        y = 10;
+    else
+        y = view_h - s_total_h + s_scroll_up;
+
+    for (int i = 0; i < s_hist_n; i++) {
+        float h = s_msg_h[i];
+        if (y + h > 0 && y < view_h)
+            draw_bubble(s_hist_role[i], s_hist[i], y);
+        y += h;
+    }
+    if (s_stream_on) {
+        if (s_stream_len > 0) {
+            if (y + s_stream_h > 0 && y < view_h)
+                draw_bubble(1, s_stream, y);
+            y += s_stream_h;
+        } else if (s_stream_waiting) {
+            if (y + s_stream_h > 0 && y < view_h)
+                draw_typing_bubble(y, now_ms);
+            y += s_stream_h;
+        }
+    }
+    if (s_rec_on) {
+        if (y + s_rec_h > 0 && y < view_h)
+            draw_recording_bubble(y, now_ms);
+        y += s_rec_h;
+    }
+
+    if (s_hist_n == 0 && !s_stream_on && !s_rec_on)
+        draw_empty_state(st, now_ms);
+
+    if (s_scroll_up > 1.0f)
+        draw_newest_chip(now_ms);
+
+    draw_input_bar(st, now_ms);
+    draw_toast(now_ms);
+}
+
+// ---------------------------------------------------------------------------
+// public draw / input
+// ---------------------------------------------------------------------------
+
+void ui_draw(const ui_state_t *st, unsigned now_ms)
+{
+    // Typing indicator: thinking with no streamed text yet.
+    s_stream_waiting = (st->connected && st->status == MUSE_STATUS_THINKING && s_stream_on && s_stream_len == 0);
+    if (s_stream_waiting)
+        s_ver++;
+    // Live recording bubble is part of the layout only while L/R is held.
+    int rec = st->recording ? 1 : 0;
+    if (rec != s_rec_on) {
+        s_rec_on = rec;
+        s_ver++;
+    }
+    s_rec_level = st->record_level;
+    s_rec_ms = st->record_ms;
+
+    C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
+    draw_top(st, now_ms);
+    draw_bottom(st, now_ms);
+    C3D_FrameEnd(0);
+}
+
+int ui_handle_input(unsigned keys_down)
+{
+    int consumed = 0;
+    float step = 34.0f;
+    if (keys_down & (KEY_UP | KEY_CPAD_UP)) {
+        s_scroll_up += step;
+        if (s_scroll_up > s_scroll_max)
+            s_scroll_up = s_scroll_max;
+        consumed = 1;
+    }
+    if (keys_down & (KEY_DOWN | KEY_CPAD_DOWN)) {
+        s_scroll_up -= step;
+        if (s_scroll_up < 0)
+            s_scroll_up = 0;
+        consumed = 1;
+    }
+    if (keys_down & KEY_RIGHT) {
+        s_scroll_up = 0;
+        consumed = 1;
+    }
+    return consumed;
+}

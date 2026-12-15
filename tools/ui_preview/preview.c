@@ -1,0 +1,473 @@
+// Host-side preview of source/ui.c using a tiny software framebuffer.
+// Build with tools/ui_preview/build.sh; outputs PPM frames into out/.
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+
+#include <3ds.h>
+#include <citro2d.h>
+
+#include "ui.h"
+#include "muse_link.h"
+
+// ---------------------------------------------------------------------------
+// software canvas
+// ---------------------------------------------------------------------------
+
+#define TOP_W 400
+#define TOP_H 240
+#define BOT_W 320
+#define BOT_H 240
+
+static float fb_top[TOP_H][TOP_W][3];
+static float fb_bot[BOT_H][BOT_W][3];
+static float *fb; // RGB triples of the active canvas
+static int fb_w, fb_h;
+
+static C3D_RenderTarget rt_top = {GFX_TOP};
+static C3D_RenderTarget rt_bot = {GFX_BOTTOM};
+
+// citro2d view matrix (C2D_ViewTranslate / C2D_ViewRotate): maps local UI
+// coordinates (x,y) to screen (a*x + b*y + tx, c*x + d*y + ty). Rotation +
+// translation only, so the inverse is the transpose of the 2x2 part.
+static float vm_a = 1, vm_b = 0, vm_c = 0, vm_d = 1, vm_tx = 0, vm_ty = 0;
+
+void C2D_ViewReset(void)
+{
+    vm_a = 1; vm_b = 0; vm_c = 0; vm_d = 1; vm_tx = 0; vm_ty = 0;
+}
+
+void C2D_ViewTranslate(float x, float y)
+{
+    // post-multiply: M = M * T
+    vm_tx += vm_a * x + vm_b * y;
+    vm_ty += vm_c * x + vm_d * y;
+}
+
+void C2D_ViewRotate(float rad)
+{
+    // post-multiply by [[cos, -sin], [sin, cos]] (citro2d: positive = CW on
+    // screen because y grows downward)
+    float cs = cosf(rad), sn = sinf(rad);
+    float a = vm_a * cs + vm_b * sn;
+    float b = -vm_a * sn + vm_b * cs;
+    float c = vm_c * cs + vm_d * sn;
+    float d = -vm_c * sn + vm_d * cs;
+    vm_a = a; vm_b = b; vm_c = c; vm_d = d;
+}
+
+static inline void blend_px(int x, int y, float r, float g, float b, float a)
+{
+    if (x < 0 || y < 0 || x >= fb_w || y >= fb_h || a <= 0.0f)
+        return;
+    if (a > 1.0f)
+        a = 1.0f;
+    float *p = fb + ((size_t)y * (size_t)fb_w + (size_t)x) * 3;
+    p[0] = p[0] * (1.0f - a) + r * a;
+    p[1] = p[1] * (1.0f - a) + g * a;
+    p[2] = p[2] * (1.0f - a) + b * a;
+}
+
+static inline void unpack(u32 c, float *r, float *g, float *b, float *a)
+{
+    *r = (float)(c & 0xFF) / 255.0f;
+    *g = (float)((c >> 8) & 0xFF) / 255.0f;
+    *b = (float)((c >> 16) & 0xFF) / 255.0f;
+    *a = (float)((c >> 24) & 0xFF) / 255.0f;
+}
+
+static void fill_screen(float *screen, int w, int h, u32 clr)
+{
+    float r, g, b, a;
+    unpack(clr, &r, &g, &b, &a);
+    // TargetClear ignores alpha on hardware (clears to the RGB)
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++) {
+            float *p = screen + ((size_t)y * w + x) * 3;
+            p[0] = r; p[1] = g; p[2] = b;
+        }
+}
+
+// ---------------------------------------------------------------------------
+// stub API
+// ---------------------------------------------------------------------------
+
+void C3D_Init(int cmd_buf_size) { (void)cmd_buf_size; }
+void C3D_Fini(void) {}
+void C2D_Init(int max_objects) { (void)max_objects; }
+void C2D_Prepare(void) {}
+void C2D_Fini(void) {}
+
+int C3D_TexInit(C3D_Tex *tex, int w, int h, GPU_TEXCOLOR fmt)
+{
+    tex->w = w; tex->h = h; tex->fmt = (int)fmt;
+    tex->data = calloc((size_t)w * (size_t)h * 2, 1);
+    tex->linear = NULL;
+    return tex->data != NULL;
+}
+
+void C3D_TexUpload(C3D_Tex *tex, const void *data)
+{
+    // Keep the linear atlas for sampling; the in-place swizzle ui.c performs on
+    // tex->data is a no-op for the software rasteriser.
+    tex->linear = data;
+}
+
+void C3D_TexFlush(C3D_Tex *tex) { (void)tex; }
+
+void C3D_TexSetFilter(C3D_Tex *tex, GPU_TEXFMT mag, GPU_TEXFMT min) { (void)tex; (void)mag; (void)min; }
+void C3D_TexSetWrap(C3D_Tex *tex, GPU_TEXWRAP s, GPU_TEXWRAP t) { (void)tex; (void)s; (void)t; }
+void C3D_TexDelete(C3D_Tex *tex)
+{
+    free(tex->data);
+    tex->data = NULL;
+    tex->linear = NULL;
+}
+
+C3D_RenderTarget *C2D_CreateScreenTarget(gfxScreen_t screen, gfx3dSide_t side)
+{
+    (void)side;
+    return screen == GFX_TOP ? &rt_top : &rt_bot;
+}
+
+void C2D_TargetClear(C3D_RenderTarget *target, u32 color)
+{
+    if (target == &rt_top)
+        fill_screen(&fb_top[0][0][0], TOP_W, TOP_H, color);
+    else
+        fill_screen(&fb_bot[0][0][0], BOT_W, BOT_H, color);
+}
+
+void C2D_SceneBegin(C3D_RenderTarget *target)
+{
+    if (target == &rt_top) {
+        fb = &fb_top[0][0][0];
+        fb_w = TOP_W; fb_h = TOP_H;
+    } else {
+        fb = &fb_bot[0][0][0];
+        fb_w = BOT_W; fb_h = BOT_H;
+    }
+}
+
+void C2D_PlainImageTint(C2D_ImageTint *tint, u32 color, float alpha)
+{
+    for (int i = 0; i < 4; i++) {
+        tint->color[i] = color;
+        tint->alpha[i] = alpha;
+    }
+}
+
+static void sample_atlas(const C3D_Tex *tex, float u, float v, float *l, float *a)
+{
+    // tex3ds/citro2d v coordinates are bottom-up (v = 0 is the last row)
+    int tw = tex->w, th = tex->h;
+    const u8 *data = (const u8 *)(tex->linear ? tex->linear : tex->data);
+    float fx = u * (float)tw - 0.5f;
+    float fy = (1.0f - v) * (float)th - 0.5f;
+    int x0 = (int)floorf(fx), y0 = (int)floorf(fy);
+    float tx = fx - (float)x0, ty = fy - (float)y0;
+    float out_l = 0, out_a = 0;
+    for (int dy = 0; dy < 2; dy++) {
+        for (int dx = 0; dx < 2; dx++) {
+            int sx = x0 + dx, sy = y0 + dy;
+            float wgt = (dx ? tx : 1.0f - tx) * (dy ? ty : 1.0f - ty);
+            if (sx < 0 || sy < 0 || sx >= tw || sy >= th)
+                continue;
+            const u8 *p = data + ((size_t)sy * tw + sx) * 2;
+            out_l += (float)p[0] * wgt;
+            out_a += (float)p[1] * wgt;
+        }
+    }
+    *l = out_l / 255.0f;
+    *a = out_a / 255.0f;
+}
+
+void C2D_DrawImageAt(C2D_Image img, float x, float y, float z, const C2D_ImageTint *tint,
+                     float scaleX, float scaleY)
+{
+    (void)z;
+    if (!img.tex || !img.subtex)
+        return;
+    const Tex3DS_SubTexture *s = img.subtex;
+    float dw = (float)s->width * scaleX;
+    float dh = (float)s->height * scaleY;
+    if (dw <= 0 || dh <= 0)
+        return;
+    // Mirror citro2d's Tex3DS_SubTexture* corner helpers, including the
+    // 90-degree rotation applied when top < bottom.
+    bool rot = s->top < s->bottom;
+    float cu[4], cv[4]; // TL, TR, BL, BR
+    if (!rot) {
+        cu[0] = s->left;  cv[0] = s->top;
+        cu[1] = s->right; cv[1] = s->top;
+        cu[2] = s->left;  cv[2] = s->bottom;
+        cu[3] = s->right; cv[3] = s->bottom;
+    } else {
+        cu[0] = s->top;    cv[0] = s->left;
+        cu[1] = s->top;    cv[1] = s->right;
+        cu[2] = s->bottom; cv[2] = s->left;
+        cu[3] = s->bottom; cv[3] = s->right;
+    }
+    float tr, tg, tb, ta;
+    unpack(tint ? tint->color[0] : 0xFFFFFFFFu, &tr, &tg, &tb, &ta);
+    if (tint)
+        ta *= tint->alpha[0];
+
+    // Screen-space bounding box of the transformed destination quad.
+    float xs[4] = {x, x + dw, x, x + dw};
+    float ys[4] = {y, y, y + dh, y + dh};
+    float minx = 1e9f, maxx = -1e9f, miny = 1e9f, maxy = -1e9f;
+    for (int i = 0; i < 4; i++) {
+        float sx = vm_a * xs[i] + vm_b * ys[i] + vm_tx;
+        float sy = vm_c * xs[i] + vm_d * ys[i] + vm_ty;
+        if (sx < minx) minx = sx;
+        if (sx > maxx) maxx = sx;
+        if (sy < miny) miny = sy;
+        if (sy > maxy) maxy = sy;
+    }
+    int x0 = (int)floorf(minx), x1 = (int)ceilf(maxx);
+    int y0 = (int)floorf(miny), y1 = (int)ceilf(maxy);
+    for (int py = y0; py < y1; py++) {
+        for (int px = x0; px < x1; px++) {
+            // inverse view transform: pixel centre -> local image coords
+            float dx = (float)px + 0.5f - vm_tx;
+            float dy = (float)py + 0.5f - vm_ty;
+            float cx = vm_a * dx + vm_c * dy;
+            float cy = vm_b * dx + vm_d * dy;
+            if (cx < x || cx > x + dw || cy < y || cy > y + dh)
+                continue;
+            float fu = (cx - x) / dw, fv = (cy - y) / dh;
+            float u = (cu[0] * (1.0f - fu) + cu[1] * fu) * (1.0f - fv)
+                    + (cu[2] * (1.0f - fu) + cu[3] * fu) * fv;
+            float v = (cv[0] * (1.0f - fu) + cv[1] * fu) * (1.0f - fv)
+                    + (cv[2] * (1.0f - fu) + cv[3] * fu) * fv;
+            float l, a;
+            sample_atlas(img.tex, u, v, &l, &a);
+            blend_px(px, py, tr * l, tg * l, tb * l, a * ta);
+        }
+    }
+}
+
+void C2D_DrawRectSolid(float x, float y, float z, float w, float h, u32 clr)
+{
+    (void)z;
+    float r, g, b, a;
+    unpack(clr, &r, &g, &b, &a);
+    // Screen-space bounding box of the transformed rect (exact for the 90
+    // degree view rotations the UI uses).
+    float xs[4] = {x, x + w, x, x + w};
+    float ys[4] = {y, y, y + h, y + h};
+    float minx = 1e9f, maxx = -1e9f, miny = 1e9f, maxy = -1e9f;
+    for (int i = 0; i < 4; i++) {
+        float sx = vm_a * xs[i] + vm_b * ys[i] + vm_tx;
+        float sy = vm_c * xs[i] + vm_d * ys[i] + vm_ty;
+        if (sx < minx) minx = sx;
+        if (sx > maxx) maxx = sx;
+        if (sy < miny) miny = sy;
+        if (sy > maxy) maxy = sy;
+    }
+    int x0 = (int)floorf(minx), x1 = (int)ceilf(maxx);
+    int y0 = (int)floorf(miny), y1 = (int)ceilf(maxy);
+    for (int py = y0; py < y1; py++) {
+        for (int px = x0; px < x1; px++) {
+            float dx = (float)px + 0.5f - vm_tx;
+            float dy = (float)py + 0.5f - vm_ty;
+            float cx = vm_a * dx + vm_c * dy;
+            float cy = vm_b * dx + vm_d * dy;
+            if (cx < x || cx > x + w || cy < y || cy > y + h)
+                continue;
+            blend_px(px, py, r, g, b, a);
+        }
+    }
+}
+
+void C2D_DrawCircleSolid(float cx, float cy, float z, float r, u32 clr)
+{
+    (void)z;
+    float cr, cg, cb, ca;
+    unpack(clr, &cr, &cg, &cb, &ca);
+    // rotation + translation only, so the circle stays a circle
+    float scx = vm_a * cx + vm_b * cy + vm_tx;
+    float scy = vm_c * cx + vm_d * cy + vm_ty;
+    int x0 = (int)floorf(scx - r), x1 = (int)ceilf(scx + r);
+    int y0 = (int)floorf(scy - r), y1 = (int)ceilf(scy + r);
+    float r2 = r * r;
+    for (int py = y0; py < y1; py++) {
+        for (int px = x0; px < x1; px++) {
+            float dx = (float)px + 0.5f - scx;
+            float dy = (float)py + 0.5f - scy;
+            float d2 = dx * dx + dy * dy;
+            if (d2 <= r2) {
+                // cheap 1px edge anti-aliasing
+                float cover = 1.0f;
+                float d = sqrtf(d2);
+                if (r - d < 1.0f)
+                    cover = r - d;
+                blend_px(px, py, cr, cg, cb, ca * cover);
+            }
+        }
+    }
+}
+
+void C3D_FrameBegin(int mode)
+{
+    (void)mode;
+    fill_screen(&fb_top[0][0][0], TOP_W, TOP_H, C2D_Color32(0, 0, 0, 255));
+    fill_screen(&fb_bot[0][0][0], BOT_W, BOT_H, C2D_Color32(0, 0, 0, 255));
+}
+
+static void write_ppm(const char *path, float *screen, int w, int h)
+{
+    FILE *f = fopen(path, "wb");
+    if (!f) {
+        perror(path);
+        return;
+    }
+    fprintf(f, "P6\n%d %d\n255\n", w, h);
+    for (int i = 0; i < w * h; i++) {
+        u8 rgb[3];
+        for (int c = 0; c < 3; c++) {
+            float v = screen[i * 3 + c];
+            if (v < 0) v = 0;
+            if (v > 1) v = 1;
+            rgb[c] = (u8)(v * 255.0f + 0.5f);
+        }
+        fwrite(rgb, 1, 3, f);
+    }
+    fclose(f);
+}
+
+void C3D_FrameEnd(int flags)
+{
+    (void)flags;
+}
+
+// ---------------------------------------------------------------------------
+// scenarios
+// ---------------------------------------------------------------------------
+
+static const char *g_out_dir = "out";
+static const char *g_filter = NULL;
+
+static void begin_state(ui_state_t *st, int status, const char *detail, int connected,
+                        int signin, int have_cookie)
+{
+    memset(st, 0, sizeof(*st));
+    st->status = status;
+    snprintf(st->detail, sizeof(st->detail), "%s", detail ? detail : "");
+    st->connected = connected;
+    st->signin_active = signin;
+    st->have_cookie = have_cookie;
+    snprintf(st->signin_url, sizeof(st->signin_url), "http://192.168.1.42:8080/");
+    ui_history_clear();
+    ui_stream_reset();
+}
+
+static void render(const char *name, const ui_state_t *st, unsigned now_ms)
+{
+    if (g_filter && strcmp(g_filter, name) != 0)
+        return;
+    ui_draw(st, now_ms);
+    char path[512];
+    snprintf(path, sizeof(path), "%s/%s_top.ppm", g_out_dir, name);
+    write_ppm(path, &fb_top[0][0][0], TOP_W, TOP_H);
+    snprintf(path, sizeof(path), "%s/%s_bot.ppm", g_out_dir, name);
+    write_ppm(path, &fb_bot[0][0][0], BOT_W, BOT_H);
+    printf("wrote %s_{top,bot}.ppm\n", name);
+}
+
+// Render the same state with the screens rotated (1 = ROT_CW, 2 = ROT_CCW).
+static void render_rot(const char *name, const ui_state_t *st, unsigned now_ms, int rot)
+{
+    ui_set_rotation(rot);
+    render(name, st, now_ms);
+    ui_set_rotation(0);
+}
+
+int main(int argc, char **argv)
+{
+    if (argc > 1)
+        g_filter = argv[1];
+    if (argc > 2)
+        g_out_dir = argv[2];
+
+    ui_init();
+    ui_state_t st;
+
+    // 1. sign-in screen (QR + steps)
+    begin_state(&st, MUSE_STATUS_IDLE, "starting...", 0, 1, 0);
+    snprintf(st.last_log, sizeof(st.last_log), "sign-in page ready");
+    render("signin", &st, 1000);
+    render_rot("signin_cw", &st, 1000, 1);
+    render_rot("signin_ccw", &st, 1000, 2);
+
+    // 2. home, connected and idle
+    begin_state(&st, MUSE_STATUS_READY, "online", 1, 0, 1);
+    snprintf(st.last_log, sizeof(st.last_log), "link.register ok");
+    render("home", &st, 1000);
+    render_rot("home_cw", &st, 1000, 1);
+    render_rot("home_ccw", &st, 1000, 2);
+
+    // 3. thinking, no text yet (typing indicator)
+    begin_state(&st, MUSE_STATUS_THINKING, "thinking...", 1, 0, 1);
+    snprintf(st.last_log, sizeof(st.last_log), "link.register ok");
+    ui_history_push(0, "What can you do on a Nintendo 3DS?");
+    ui_stream_begin();
+    render("thinking", &st, 1300);
+    render_rot("thinking_cw", &st, 1300, 1);
+
+    // 4. conversation with a streaming reply
+    begin_state(&st, MUSE_STATUS_THINKING, "thinking...", 1, 0, 1);
+    snprintf(st.last_log, sizeof(st.last_log), "link.register ok");
+    ui_history_push(0, "Hey Muse! What can you do on a 3DS?");
+    ui_history_push(1, "I can chat with you right here on both screens, and through the "
+                       "gadget link I can report device health and react to what you press. "
+                       "Ask me anything!");
+    ui_history_push(0, "Write me a tiny poem about blue pixels.");
+    ui_stream_begin();
+    ui_stream_append("Blue pixels hum,\na bright orb begins to glow\nthe top screen");
+    render("chat", &st, 1600);
+    render_rot("chat_cw", &st, 1600, 1);
+    render_rot("chat_ccw", &st, 1600, 2);
+
+    // 4b. push-to-talk recording (holding L/R)
+    begin_state(&st, MUSE_STATUS_READY, "online", 1, 0, 1);
+    snprintf(st.last_log, sizeof(st.last_log), "link.register ok");
+    ui_history_push(0, "Hey Muse!");
+    ui_history_push(1, "Hi! How can I help?");
+    st.recording = 1;
+    st.record_level = 0.62f;
+    st.record_ms = 3200;
+    render("recording", &st, 1800);
+    render_rot("recording_cw", &st, 1800, 1);
+    render_rot("recording_ccw", &st, 1800, 2);
+
+    // 4c. voice note sent: transcript replaced the placeholder, reply pending
+    begin_state(&st, MUSE_STATUS_THINKING, "thinking...", 1, 0, 1);
+    snprintf(st.last_log, sizeof(st.last_log), "link.register ok");
+    ui_history_push(0, "Voice note");
+    ui_history_update_last(0, "What is the weather like on the moon?");
+    ui_stream_begin();
+    render("voice", &st, 2000);
+    render_rot("voice_cw", &st, 2000, 1);
+
+    // 5. connection error / offline
+    begin_state(&st, MUSE_STATUS_ERROR, "disconnected", 0, 0, 0);
+    snprintf(st.error, sizeof(st.error), "cookie rejected (HTTP 401) - sign in again");
+    snprintf(st.last_log, sizeof(st.last_log), "connect failed");
+    render("offline", &st, 1000);
+    render_rot("offline_cw", &st, 1000, 1);
+
+    // 6. auto-rotate on: hint reflects it, and the ZL toggle toast is showing
+    begin_state(&st, MUSE_STATUS_READY, "online", 1, 0, 1);
+    snprintf(st.last_log, sizeof(st.last_log), "link.register ok");
+    st.autorotate = 1;
+    ui_toast("Auto-rotate on  \xE2\x80\xA2  ZL toggles", 2000);
+    render("autorotate", &st, 2400);
+    render_rot("autorotate_cw", &st, 2400, 1);
+    render_rot("autorotate_ccw", &st, 2400, 2);
+
+    ui_shutdown();
+    return 0;
+}

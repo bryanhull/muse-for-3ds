@@ -1,0 +1,26 @@
+# Build output
+build/
+*.3dsx
+*.elf
+*.cia
+*.smdh
+*.map
+
+# CIA packaging tools downloaded by tools/get-cia-tools.sh
+tools/bin/
+
+# Host UI preview build artifacts
+tools/ui_preview/.zig-cache/
+tools/ui_preview/.zig-global/
+tools/ui_preview/out/
+tools/ui_preview/preview.exe
+tools/ui_preview/preview.pdb
+
+# Local workspace / agent data
+.workbuddy-ai/
+
+# OS junk
+Thumbs.db
+Desktop.ini
+.DS_Store
+*.log
