@@ -1,0 +1,130 @@
+#define main preview_main
+#include "tools/ui_preview/preview.c"
+#undef main
+#include "source/ui.c"
+#include <sys/stat.h>
+#define KEY_L (1u<<9)
+#define KEY_R (1u<<8)
+#define KEY_START (1u<<3)
+#define KEY_SELECT (1u<<2)
+#define KEY_ZL (1u<<14)
+#define KEY_TOUCH (1u<<20)
+#define MUSE_PLATFORM_H
+#define mkdir(...) 0
+#define fopen(...) NULL
+#define remove(...) 0
+#define gfxInitDefault()
+#define gfxExit()
+#define platform_init()
+#define hidScanInput()
+typedef struct { int px,py; } touchPosition;
+typedef int SwkbdState;
+typedef int SwkbdButton;
+#define swkbdInit(...)
+#define swkbdSetHintText(...)
+#define swkbdSetValidation(...)
+#define swkbdSetButton(...)
+#define swkbdInputText(...) 0
+#define SWKBD_BUTTON_RIGHT 1
+#define hidTouchRead(t) (*(t) = (touchPosition){0,0})
+static int frame=0,fail=0,uploads=0,starts=0;
+static u32 inputs[6];
+static int aptMainLoop(void) { return ++frame <= 4; }
+static u32 hidKeysHeld(void) { return inputs[frame]; }
+static u32 hidKeysDown(void) { return inputs[frame] & ~inputs[frame-1]; }
+static u32 hidKeysUp(void) { return inputs[frame-1] & ~inputs[frame]; }
+
+typedef int APT_HookType, aptHookCookie;
+enum {APTHOOK_ONSUSPEND,APTHOOK_ONSLEEP,APTHOOK_ONRESTORE,APTHOOK_ONWAKEUP};
+#define aptHook(...)
+#define aptUnhook(...)
+#define swkbdSetInitialText(...)
+#define main muse_main
+#include "source/main.c"
+#undef main
+void speech_stop(void){}
+void speech_pump(void){}
+int speech_toggle(const char*t){return 0;}
+int avatar_forget(void){return 0;}
+int muse_forget(void){return 0;}
+void muse_forget_memory(void){}
+int muse_has_credentials(void){return 1;}
+int muse_busy(void){return 0;}
+int muse_can_send(void){return g_ui.status==MUSE_STATUS_READY;}
+const muse_choices_t *muse_choices(void){return NULL;}
+int muse_select(int i,char*b,size_t n){return -1;}
+const char *muse_active_chat_title(void){return "main";}
+int voice_init(void){return 0;}
+void voice_shutdown(void){}
+int voice_record_start(void){starts++; return 0;}
+int voice_record_pump(float *level,unsigned *ms){*level=0;*ms=500;return 1;}
+const int16_t *voice_record_stop(size_t *samples){static int16_t silence[8182];*samples=8182;return silence;}
+int motion_init(void){return 0;}
+void motion_shutdown(void){}
+int motion_poll(unsigned now,int r){return -1;}
+void avatar_init(void){}
+void avatar_on_connected(const char*v){}
+void avatar_on_fetched(const uint8_t*j,size_t n,int64_t t){}
+int net_init(void){return 0;}
+void net_exit(void){}
+int net_local_ip(char*out,size_t cap){return 0;}
+uint32_t net_now_ms(void){return 500*frame;}
+int signin_server_start(int port){return 0;}
+int signin_server_poll(void){return 0;}
+void signin_server_stop(void){}
+void muse_link_set_callbacks(const muse_callbacks_t *cb){}
+int muse_cookie_load(char *out,size_t cap){return 1;}
+int muse_connect(char*err,size_t cap){on_status(MUSE_STATUS_READY,"online");return 0;}
+void muse_disconnect(void){}
+int muse_list_chats(void){return 0;}
+int muse_send_chat(const char*t){return 0;}
+int muse_fetch_avatar(void){return 0;}
+const char *muse_vm_id(void){return "";}
+const char *muse_active_chat_id(void){return "";}
+int muse_active_is_side(void){return 0;}
+int muse_switch_chat(const char*id,const char*t){return 0;}
+int muse_new_side_chat(void){return 0;}
+static int logout_test;
+int muse_poll(int timeout) {
+    if (logout_test && frame == 1) {
+        ui_history_push(0,"account-A-placeholder");
+        ui_stream_begin();
+        ui_stream_append("account-A-partial");
+        g_chat_n=1;
+        strcpy(g_chat_items[0].title,"account-A");
+        ui_chats_set(g_chat_items,1,0,1);
+    }
+    return 0;
+}
+void muse_cancel_turn(void){}
+int muse_send_voice(const int16_t *pcm,size_t samples) {
+    ++uploads;
+    printf("voice send attempt frame=%d L-held=%d picker-open=%d result=%d\n",frame,!!(hidKeysHeld()&KEY_L),ui_chat_picker_is_open(),-fail);
+    return -fail;
+}
+int main(int argc,char**argv) {
+   const char *mode = argc>1 ? argv[1] : "picker";
+   fail=!strcmp(mode,"failure");
+   logout_test=!strcmp(mode,"logout");
+   int normal=!strcmp(mode,"normal");
+   if(logout_test) inputs[2]=KEY_Y;
+   else {
+       inputs[1]=KEY_L;
+       if(!normal && !fail) inputs[2]=KEY_L|KEY_B;
+       if(!normal) inputs[3]=inputs[4]=KEY_L;
+   }
+   muse_main(0,NULL);
+   if(logout_test) {
+       printf("  sign-in=%d history=%d stream=%d picker rows cached by main=%d\n",
+           g_ui.signin_active,s_hist_n,s_stream_on,g_chat_n);
+   } else {
+       printf("  starts=%d upload attempts=%d thinking=%d waiting for voice=%d\n",
+           starts,uploads,g_ui.status==MUSE_STATUS_THINKING,g_voice_turn);
+   }
+   int ok=logout_test ? g_ui.signin_active && !s_hist_n && !s_stream_on && !g_chat_n
+        : normal ? uploads==1 && starts==1
+        : fail ? starts==2 && uploads==1
+        : uploads==0;
+   printf("%s %s\n",ok?"PASS":"FAIL",logout_test?"Y clears account UI":normal?"physical release sends once":fail?"can record again after immediate send error":"B while holding L does not send");
+   return ok?0:1;
+}

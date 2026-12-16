@@ -21,20 +21,17 @@ export DEVKITARM=${DEVKITARM:-$DEVKITPRO/devkitARM}
 cd "$(dirname "${BASH_SOURCE[0]}")" || exit 1
 
 echo "DEVKITPRO=$DEVKITPRO"
-echo "gcc: $($DEVKITARM/bin/arm-none-eabi-gcc.exe -dumpversion 2>&1)"
+echo "gcc: $($DEVKITARM/bin/arm-none-eabi-gcc -dumpversion 2>&1)"
 echo "pwd: $(pwd)"
 echo
 
-make "$@"
-status=$?
-
-echo
-if [ -f muse.3dsx ]; then
-  ls -la muse.3dsx muse.elf muse.smdh 2>/dev/null
-  echo
-  echo "Deploy to a console on the same Wi-Fi (Homebrew Launcher open):"
-  echo "  $DEVKITPRO/tools/bin/3dslink.exe \"$(pwd)/muse.3dsx\""
-else
-  echo "build failed (status=$status)"
-  exit $status
-fi
+make "$@" || exit $?
+case " $* " in
+  *" clean "*|*" art "*|*" tools "*) exit 0 ;;
+  *" cia "*) test -s muse.cia || exit 1 ;;
+esac
+for f in muse.3dsx muse.elf muse.smdh; do
+  test -s "$f" || { echo "missing $f" >&2; exit 1; }
+done
+ls -la muse.3dsx muse.elf muse.smdh
+echo "Deploy with $DEVKITPRO/tools/bin/3dslink $(pwd)/muse.3dsx"
