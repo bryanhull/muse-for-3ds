@@ -195,10 +195,10 @@ def jolly_silhouette(cx, top, h, flare=0.87, round_bot=0.19, grow=0.0):
         th = (math.pi / 2) * i / 20
         right.append((ccx + cr * math.cos(th), ccy + cr * math.sin(th)))
 
-    # arms: from the shoulders (~0.56h) the outer edge swells gently outward
+    # arms: from the shoulders (~0.605h) the outer edge swells gently outward
     # and the arms hang down along the sides all the way to the base
-    arm_start = top + 0.56 * h
-    arm_ramp = 0.30 * h
+    arm_start = top + 0.605 * h
+    arm_ramp = 0.27 * h
     arm_bulge = 0.045 * h
 
     def arm_bump(y):
@@ -290,7 +290,7 @@ def draw_jolly(img, S):
     img = _tint(img, JOLLY_FUR_SH, clipped(blur(m, S * 0.015)), opacity=200)
 
     # ---- hanging arms: belly shadow, long crease from armpit to base, nub light ----
-    arm_start = top + 0.565 * h
+    arm_start = top + 0.605 * h
     for side in (-1, 1):
         # soft shadow on the belly just inside the crease (tall, follows the arm)
         m = Image.new("L", (S, S), 0)
@@ -298,7 +298,7 @@ def draw_jolly(img, S):
         for k in range(12):
             t = k / 11.0
             px = cx + side * (0.262 + 0.050 * t) * h
-            py = top + (0.600 + 0.330 * t) * h
+            py = top + (0.645 + 0.285 * t) * h
             _disc(dm, px, py, (0.030 + 0.006 * t) * h, 0.042 * h, 115)
         img = _tint(img, JOLLY_FUR_SH, clipped(blur(m, S * 0.018)), opacity=165)
 
@@ -309,7 +309,7 @@ def draw_jolly(img, S):
         for k in range(21):
             t = k / 20.0
             px = cx + side * (0.270 + 0.060 * (t ** 0.85)) * h
-            py = top + (0.575 + 0.375 * t) * h
+            py = top + (0.620 + 0.330 * t) * h
             if prev is not None:
                 w = max(2.0, 0.024 * h * (1.0 - 0.50 * t))
                 dm.line([prev, (px, py)], fill=185, width=int(round(w)))
@@ -325,7 +325,7 @@ def draw_jolly(img, S):
         for k in range(9):
             t = k / 8.0
             px = cx + side * (0.355 + 0.042 * t) * h
-            py = top + (0.655 + 0.235 * t) * h
+            py = top + (0.690 + 0.200 * t) * h
             _disc(dm, px, py, 0.027 * h, 0.040 * h, 150)
         img = _tint(img, JOLLY_FUR_HI, clipped(blur(m, S * 0.016)), opacity=175)
 
@@ -335,7 +335,7 @@ def draw_jolly(img, S):
         for k in range(8):
             t = k / 7.0
             px = cx + side * (0.420 + 0.036 * t) * h
-            py = top + (0.680 + 0.200 * t) * h
+            py = top + (0.710 + 0.170 * t) * h
             _disc(dm, px, py, 0.024 * h, 0.040 * h, 130)
         img = _tint(img, JOLLY_FUR_SH, clipped(blur(m, S * 0.016)), opacity=150)
 
