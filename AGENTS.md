@@ -167,7 +167,7 @@ Sign-in and connection chain:
 - After the Noise session is established, the client opens a `POST /link-control`
   stream and sends `link.register`; it waits up to 15 seconds for the ack while
   polling. It then subscribes to the main chat (`POST /chat/subscribe`) and
-  enters READY. `muse_poll(16)` runs from the main loop, sends a WebSocket ping
+  enters READY. `muse_poll(3)` runs from the main loop, sends a WebSocket ping
   every 15 seconds, decodes inbound Noise service frames and dispatches them.
 
 Threading, state and ownership:

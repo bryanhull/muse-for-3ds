@@ -390,7 +390,7 @@ citro2d's view matrix (`C2D_ViewReset` / `C2D_ViewTranslate` /
 
 ## Verification and licensing
 
-Pushes and pull requests run offline protocol, rendering, input and speech
+Pushes to main and pull requests run offline protocol, rendering, input and speech
 checks plus a clean devkitARM build. Manually running the workflow also
 requests CIA packaging. Host checks use synthetic events and a software
 renderer. Live account, DSP, memory pressure and physical controls still
