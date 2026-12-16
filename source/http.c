@@ -89,9 +89,8 @@ static int decode_chunked(char *body, size_t len)
             *semi = '\0';
         unsigned long chunk = strtoul(sizebuf, NULL, 16);
         r += 2; // skip CRLF
-        if (chunk == 0)
-            break;
-        if (r + chunk > len)
+        if (!chunk) return r+2 <= len && !memcmp(body+r,"\r\n",2) ? (int)w : -1;
+        if (chunk > len - r)
             return -1;
         memmove(body + w, body + r, chunk);
         w += chunk;
@@ -99,7 +98,7 @@ static int decode_chunked(char *body, size_t len)
         if (r + 1 < len && body[r] == '\r' && body[r + 1] == '\n')
             r += 2;
     }
-    return (int)w;
+    return -1;
 }
 
 int https_request(const char *host, const char *method, const char *path,
@@ -107,10 +106,6 @@ int https_request(const char *host, const char *method, const char *path,
                   http_response_t *resp)
 {
     memset(resp, 0, sizeof(*resp));
-
-    char ip[64];
-    if (net_resolve(host, ip, sizeof(ip)) != 0)
-        return -1;
 
     int fd = net_tcp_connect(host, 443, 15000);
     if (fd < 0)
@@ -168,8 +163,7 @@ int https_request(const char *host, const char *method, const char *path,
     int header_end = -1;
     while (ok) {
         if (len + 4096 + 1 > cap) {
-            if (cap >= HTTP_MAX_RESPONSE)
-                break;
+            if (cap >= HTTP_MAX_RESPONSE) { ok=0; break; }
             size_t ncap = cap * 2;
             if (ncap > HTTP_MAX_RESPONSE)
                 ncap = HTTP_MAX_RESPONSE;
@@ -189,15 +183,6 @@ int https_request(const char *host, const char *method, const char *path,
                 char *p = strstr(buf, "\r\n\r\n");
                 if (p) {
                     header_end = (int)(p - buf);
-                    // If no body is expected, stop right here.
-                    char *cl = ci_strstr(buf, "\r\nContent-Length:");
-                    if (!cl || cl > p) {
-                        // Either no Content-Length or chunked; keep reading
-                        // until close unless the header says Content-Length: 0.
-                        if (!cl) {
-                            // keep reading; connection close will end it
-                        }
-                    }
                 }
             }
             if (header_end >= 0) {
@@ -212,7 +197,7 @@ int https_request(const char *host, const char *method, const char *path,
             }
             continue;
         }
-        // n == 0 timeout, n == -1 close, n == -2 error
+        if (n != -1) ok = 0;
         break;
     }
 
@@ -250,6 +235,11 @@ int https_request(const char *host, const char *method, const char *path,
         if (te && te < buf + header_end && ci_strstr(te, "chunked") &&
             ci_strstr(te, "chunked") < buf + header_end)
             chunked = 1;
+    }
+    const char *cl = ci_strstr(buf,"\r\nContent-Length:");
+    if (!chunked && cl && strtoul(cl+17,NULL,10)!=blen) {
+        free(buf);
+        return -8;
     }
     char *out = (char *)malloc(blen + 1);
     if (!out) {

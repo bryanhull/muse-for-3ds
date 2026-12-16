@@ -1,6 +1,7 @@
 // avatar.c - decode the current Muse avatar JPEG (VM Gadget API), remove its
 // white backdrop so it sits on the UI, hand it to the UI and cache it on SD.
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -140,6 +141,9 @@ static int decode_and_show(const uint8_t *jpeg, size_t len)
     if (len == 0 || len > AVATAR_MAX_BYTES)
         return -1;
     int w = 0, h = 0, comp = 0;
+    if (!stbi_info_from_memory(jpeg,(int)len,&w,&h,&comp) ||
+        w < AVATAR_MIN_EDGE || h < AVATAR_MIN_EDGE || w > AVATAR_MAX_EDGE || h > AVATAR_MAX_EDGE)
+        return -1;
     unsigned char *rgba = stbi_load_from_memory(jpeg, (int)len, &w, &h, &comp, 4);
     if (!rgba)
         return -1;
@@ -150,10 +154,22 @@ static int decode_and_show(const uint8_t *jpeg, size_t len)
     matte_white(rgba, w, h);
     ui_set_avatar(rgba, w, h);
     stbi_image_free(rgba);
-    return 0;
+    return ui_has_avatar() ? 0 : -1;
 }
 
-void avatar_init(void)
+void avatar_init(void) { ui_clear_avatar(); }
+
+int avatar_forget(void)
+{
+    ui_clear_avatar();
+    memset(s_cached_vm,0,sizeof(s_cached_vm));
+    s_cached_rev=0;
+    int bad = remove(AVATAR_JPG_PATH) && errno != ENOENT;
+    if (remove(AVATAR_META_PATH) && errno != ENOENT) bad=1;
+    return bad;
+}
+
+static void load_cached(const char *owner)
 {
     size_t len = 0;
     uint8_t *jpg = read_file(AVATAR_JPG_PATH, &len);
@@ -169,7 +185,7 @@ void avatar_init(void)
         }
         fclose(f);
     }
-    if (decode_and_show(jpg, len) != 0) {
+    if (!s_cached_vm[0] || strcmp(owner,s_cached_vm) || decode_and_show(jpg, len) != 0) {
         // Corrupt or unreadable cache: drop it and keep the built-in Jolly.
         remove(AVATAR_JPG_PATH);
         remove(AVATAR_META_PATH);
@@ -181,6 +197,7 @@ void avatar_init(void)
 
 void avatar_on_connected(const char *vm_id)
 {
+    if (vm_id && *vm_id && !s_cached_vm[0]) load_cached(vm_id);
     if (!vm_id)
         vm_id = "";
     if (s_cached_vm[0] && strcmp(s_cached_vm, vm_id) != 0) {
@@ -203,17 +220,17 @@ void avatar_on_fetched(const uint8_t *jpeg, size_t len, int64_t updated_ms)
         // Keep whatever avatar is on screen; the next refresh tries again.
         return;
     }
-    FILE *f = fopen(AVATAR_JPG_PATH, "wb");
-    if (f) {
-        fwrite(jpeg, 1, len, f);
-        fclose(f);
-    }
-    const char *vm = muse_vm_id();
-    snprintf(s_cached_vm, sizeof(s_cached_vm), "%s", vm ? vm : "");
-    s_cached_rev = updated_ms;
-    f = fopen(AVATAR_META_PATH, "w");
-    if (f) {
-        fprintf(f, "%s %lld\n", s_cached_vm, (long long)updated_ms);
-        fclose(f);
-    }
+    muse_avatar_set_revision(updated_ms);
+    // Never expose a new image with the previous owner's metadata.
+    if (remove(AVATAR_META_PATH) && errno != ENOENT) return;
+    FILE *f = fopen(AVATAR_JPG_PATH,"wb");
+    if (!f) return;
+    int ok = fwrite(jpeg,1,len,f)==len;
+    if (fclose(f) || !ok) return;
+    f=fopen(AVATAR_META_PATH,"w");
+    if (!f) return;
+    ok = fprintf(f,"%s %lld\n",muse_vm_id(),(long long)updated_ms)>0;
+    if (fclose(f) || !ok) { remove(AVATAR_META_PATH); return; }
+    snprintf(s_cached_vm,sizeof(s_cached_vm),"%s",muse_vm_id());
+    s_cached_rev=updated_ms;
 }

@@ -80,7 +80,9 @@ int net_resolve(const char *host, char *ip_out, size_t cap)
 
 uint32_t net_now_ms(void)
 {
-    return osGetTime() & 0xFFFFFFFFu;
+    u64 tick=svcGetSystemTick();
+    return (uint32_t)((tick / SYSCLOCK_ARM11)*1000 +
+                      (tick % SYSCLOCK_ARM11)*1000 / SYSCLOCK_ARM11);
 }
 
 int net_tcp_connect(const char *host, int port, int timeout_ms)
@@ -126,8 +128,7 @@ int net_tcp_connect(const char *host, int port, int timeout_ms)
         }
     }
 
-    if (flags >= 0)
-        fcntl(fd, F_SETFL, flags);
+
 
     int one = 1;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
@@ -140,30 +141,14 @@ void net_close(int fd)
         close(fd);
 }
 
-int net_write_all(int fd, const void *buf, size_t len, int timeout_ms)
+int net_write_some(int fd, const void *buf, size_t len, int timeout_ms)
 {
-    const unsigned char *p = (const unsigned char *)buf;
-    size_t sent = 0;
-    uint32_t start = net_now_ms();
-    while (sent < len) {
-        struct pollfd pfd;
-        pfd.fd = fd;
-        pfd.events = POLLOUT;
-        pfd.revents = 0;
-        int pr = poll(&pfd, 1, timeout_ms);
-        if (pr <= 0)
-            return -1;
-        int n = send(fd, p + sent, len - sent, 0);
-        if (n <= 0) {
-            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
-                continue;
-            return -1;
-        }
-        sent += (size_t)n;
-        if ((int32_t)(net_now_ms() - start) > timeout_ms)
-            return -1;
-    }
-    return (int)sent;
+    struct pollfd pfd = {fd, POLLOUT, 0};
+    int ready = poll(&pfd,1,timeout_ms);
+    if (ready <= 0) return ready;
+    int n=send(fd,buf,len,0);
+    if (n<0 && (errno==EAGAIN || errno==EWOULDBLOCK)) return 0;
+    return n>0 ? n : -1;
 }
 
 int net_read_some(int fd, void *buf, size_t len, int timeout_ms)
@@ -184,32 +169,4 @@ int net_read_some(int fd, void *buf, size_t len, int timeout_ms)
         return -1;
     }
     return n;
-}
-
-int net_local_ip(char *out, size_t cap)
-{
-    int fd = socket(AF_INET, SOCK_DGRAM, 0);
-    if (fd < 0)
-        return -1;
-    struct sockaddr_in dst;
-    memset(&dst, 0, sizeof(dst));
-    dst.sin_family = AF_INET;
-    dst.sin_port = htons(80);
-    dst.sin_addr.s_addr = inet_addr("8.8.8.8");
-    if (connect(fd, (struct sockaddr *)&dst, sizeof(dst)) != 0) {
-        close(fd);
-        return -1;
-    }
-    struct sockaddr_in local;
-    socklen_t slen = sizeof(local);
-    if (getsockname(fd, (struct sockaddr *)&local, &slen) != 0) {
-        close(fd);
-        return -1;
-    }
-    close(fd);
-    const char *s = inet_ntoa(local.sin_addr);
-    if (!s)
-        return -1;
-    snprintf(out, cap, "%s", s);
-    return 0;
 }

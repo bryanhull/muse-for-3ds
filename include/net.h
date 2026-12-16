@@ -19,12 +19,9 @@ int net_tcp_connect(const char *host, int port, int timeout_ms);
 void net_close(int fd);
 
 // Write/read helpers with timeout. Return bytes transferred, or -1 on error.
-int net_write_all(int fd, const void *buf, size_t len, int timeout_ms);
+int net_write_some(int fd, const void *buf, size_t len, int timeout_ms);
 // Returns >0 bytes read, 0 on timeout, -1 on error/close.
 int net_read_some(int fd, void *buf, size_t len, int timeout_ms);
-
-// Local IPv4 address as a dotted-quad string. Returns 0 on success.
-int net_local_ip(char *out, size_t cap);
 
 // Monotonic milliseconds (wraps ~49 days; compare with signed difference).
 uint32_t net_now_ms(void);

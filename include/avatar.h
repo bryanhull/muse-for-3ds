@@ -13,6 +13,7 @@
 // tells the link which revision is already on disk); then muse_fetch_avatar().
 // New avatars arrive through the link's on_avatar callback -> avatar_on_fetched.
 
+int avatar_forget(void);
 void avatar_init(void);
 void avatar_on_connected(const char *vm_id);
 void avatar_on_fetched(const uint8_t *jpeg, size_t len, int64_t updated_ms);
