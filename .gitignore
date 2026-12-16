@@ -36,3 +36,10 @@ avatar.txt
 *.lst
 
 __pycache__/
+
+device.json
+device.json.new
+device.json.bak
+pairing.json
+sdk_token
+.venv/

@@ -69,7 +69,10 @@ void muse_link_set_callbacks(const muse_callbacks_t *cbs);
 // hatch_sess values are long opaque tokens (observed ~920 chars, URL-encoded
 // ":" included), so allow plenty of headroom everywhere a cookie is buffered.
 #define MUSE_COOKIE_MAX 2048
+// 1 available, 0 absent, -1 invalid device file.
 int muse_has_credentials(void);
+// Accept only a decrypted, locally confirmed transfer.
+int muse_import(const char *json, int gadget, int persist);
 int muse_cookie_valid(const char *cookie);
 int muse_cookie_load(char *out, size_t cap);   // 1 found, 0 missing
 int muse_cookie_save(const char *cookie);      // 0 ok, <0 error

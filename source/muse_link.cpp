@@ -9,7 +9,7 @@
 //                    (link.register / link.invoke / link.result) and the chat
 //                    streams (/chat/subscribe events, /chat/stream posts)
 //
-// All calls are cooperative: muse_connect() blocks through the handshake and
+// All calls are cooperative: muse_connect() advances one phase per call and
 // muse_poll() drains inbound frames from the UI loop.
 
 #include <cerrno>
@@ -20,6 +20,8 @@
 #include <cstring>
 #include <string>
 #include <vector>
+#include <ctime>
+#include "device.hpp"
 
 #include <xplat/noise/core/ClientSession.h>
 #include <xplat/noise/core/MbedtlsCryptoBackend.h>
@@ -64,7 +66,9 @@ struct Link {
     char cookie[MUSE_COOKIE_MAX] = {0};
     char vm_id[160] = {0};
     char endpoint[300] = {0};
-    char token[1280] = {0};
+    Device device{};
+    bool rotated=false;
+    char token[4096] = {0};
     char notary[800] = {0};
     char node_id[64] = {0};
     char display_name[48] = "Muse 3DS";
@@ -82,7 +86,7 @@ struct Link {
     std::vector<uint8_t> wsOut, svcScratch, envScratch, tfScratch, srScratch, wsRx;
     std::vector<HeaderView> hdrStorage;
 
-    enum class Phase { Session, Token, Dial, TLS, Upgrade, Hello, Handshake, Register, Wait };
+    enum class Phase { Session, Token, Refresh, Fetch, Dial, TLS, Upgrade, Hello, Handshake, Register, Wait };
     Phase phase = Phase::Session;
     uint32_t phase_start = 0;
     bool connected = false;
@@ -232,6 +236,9 @@ static char once[MUSE_COOKIE_MAX];
 static const char *ONCE_PATH = "sdmc:/muse/once.txt";
 extern "C" int muse_has_credentials(void)
 {
+    Device d{};
+    int stored=d.load();
+    if (stored) return stored;
     char value[MUSE_COOKIE_MAX];
     return muse_cookie_load(value,sizeof(value));
 }
@@ -275,6 +282,28 @@ extern "C" int muse_cookie_save(const char *cookie)
     bool ok = fwrite(clean, 1, strlen(clean), f) == strlen(clean);
     if (fclose(f) || !ok) { remove(COOKIE_PATH); return -2; }
     return 0;
+}
+
+extern "C" int muse_import(const char *json, int gadget, int persist)
+{
+    // Do not silently replace a paired account or import over a failed erase.
+    Device current{};
+    if (current.load()!=0 || once[0]) return -1;
+    if (gadget) {
+        Device d{};
+        if (!d.parse(json)) return -1;
+        d.issued = (double)time(nullptr);
+        return d.save() ? 0 : -1;
+    }
+    cJSON *root=cJSON_ParseWithOpts(json,nullptr,1);
+    const char *value=jstr(root,"session");
+    int rc=-1;
+    if (muse_cookie_valid(value)) {
+        if (persist) rc=muse_cookie_save(value);
+        else { strcpy(once,value); rc=0; }
+    }
+    cJSON_Delete(root);
+    return rc;
 }
 
 static void load_node_id(Link *l)
@@ -577,7 +606,7 @@ static int open_subscribe(Link *l, bool want_history, int hist_limit)
     HeaderView hdrs[4];
     size_t nh = 0;
     hdrs[nh++] = {StringView("x-request-id"), StringView(req_id)};
-    hdrs[nh++] = {StringView("x-app-id"), StringView(WEB_APP_ID)};
+    hdrs[nh++] = {StringView("x-app-id"), StringView(l->device.active() ? "musegadget" : WEB_APP_ID)};
     hdrs[nh++] = {StringView("Content-Type"), StringView("application/json")};
     hdrs[nh++] = {StringView("accept"), StringView("application/x-ndjson")};
     char body[128];
@@ -1474,6 +1503,8 @@ extern "C" void muse_disconnect(void)
     if (!l)
         return;
     l->phase = Link::Phase::Session;
+    l->device = {};
+    l->rotated=false;
     if (l->session) {
         delete l->session;
         l->session = nullptr;
@@ -1534,6 +1565,7 @@ extern "C" int muse_forget(void)
     muse_forget_memory();
     bool ok = remove(COOKIE_PATH) == 0 || errno == ENOENT;
     if (remove(ONCE_PATH) && errno != ENOENT) ok = false;
+    if (Device::forget()) ok=false;
     return ok ? 0 : -1;
 }
 
@@ -1556,7 +1588,11 @@ static char *build_register_json(Link *l, const char *req_id)
     cJSON_AddStringToObject(p, "display_name", l->display_name);
     cJSON_AddStringToObject(p, "platform", "nintendo-3ds");
     cJSON_AddStringToObject(p, "version", "0.1.0");
-    cJSON_AddStringToObject(p, "device_family", "link");
+    cJSON_AddStringToObject(p, "device_family", l->device.active() ? "gadget" : "link");
+    if (l->device.active()) {
+        cJSON *metadata = cJSON_AddObjectToObject(p,"metadata");
+        cJSON_AddStringToObject(metadata,"model_name","Nintendo 3DS");
+    }
     cJSON_AddStringToObject(p, "model_id", "muse-3ds");
     cJSON_AddBoolToObject(p, "is_wakeup_supported", false);
     cJSON *cmds = cJSON_CreateObject();
@@ -1575,6 +1611,11 @@ static char *build_register_json(Link *l, const char *req_id)
 
 static int build_upgrade_path(Link *l, char *out, size_t cap)
 {
+    if (l->device.active()) {
+        // Device VM ids contain only unreserved characters. No secrets in URL.
+        int n=snprintf(out,cap,NOISE_PATH "?vm_id=%s",l->vm_id);
+        return n>0 && (size_t)n<cap ? 0 : -1;
+    }
     char e_vm[512], e_tok[4096], e_not[2560], req_id[48];
     if (http_url_encode(l->vm_id, e_vm, sizeof(e_vm)) < 0 ||
         http_url_encode(l->token, e_tok, sizeof(e_tok)) < 0 ||
@@ -1592,6 +1633,17 @@ static int advance_connect(Link *l, char *err, size_t err_cap)
     using Phase = Link::Phase;
     switch (l->phase) {
     case Phase::Session: {
+        int stored=l->device.load();
+        if (stored<0) {
+            snprintf(err,err_cap,"Cannot read device pairing. Y forgets it.");
+            return -1;
+        }
+        if (stored) {
+            strcpy(l->node_id,l->device.node);
+            set_status(l,MUSE_STATUS_SIGNING_IN,"Checking device access...");
+            l->phase=l->device.due() ? Phase::Refresh : Phase::Fetch;
+            return MUSE_CONNECT_PENDING;
+        }
         load_node_id(l);
 
         char cookie[MUSE_COOKIE_MAX];
@@ -1604,6 +1656,30 @@ static int advance_connect(Link *l, char *err, size_t err_cap)
         if (rc != 0)
             return rc == -1 ? MUSE_AUTH_REJECTED : -1;
         l->phase = Phase::Token;
+        return MUSE_CONNECT_PENDING;
+    }
+    case Phase::Refresh: {
+        int rc=l->device.rotate();
+        if (rc==401) return MUSE_AUTH_REJECTED;
+        if (rc) {
+            snprintf(err,err_cap,"Cannot refresh device. Check Wi-Fi and SD.");
+            return -1;
+        }
+        l->rotated=true;
+        l->phase=Phase::Fetch;
+        return MUSE_CONNECT_PENDING;
+    }
+    case Phase::Fetch: {
+        int rc=l->device.fetch(l->vm_id,sizeof l->vm_id,l->token,sizeof l->token);
+        if (rc==401 && !l->rotated) {
+            l->phase=Phase::Refresh;
+            return MUSE_CONNECT_PENDING;
+        }
+        if (rc) {
+            snprintf(err,err_cap,"Cannot reach paired Muse.");
+            return -1;
+        }
+        l->phase=Phase::Dial;
         return MUSE_CONNECT_PENDING;
     }
     case Phase::Token: {
@@ -1651,7 +1727,11 @@ static int advance_connect(Link *l, char *err, size_t err_cap)
             snprintf(err, err_cap, "upgrade path too long");
             return -1;
         }
-        int wrc = ws_connect(&l->ws, &l->tls, GATEWAY_HOST, path, NULL, 15000);
+        std::string bearer;
+        if (l->device.active())
+            bearer=std::string("Authorization: Bearer ")+l->token+"\r\n";
+        int wrc = ws_connect(&l->ws, &l->tls, GATEWAY_HOST, path,
+                             bearer.empty() ? nullptr : bearer.c_str(), 15000);
         free(path);
         if (wrc != 0) {
             if (wrc > 0)
@@ -1876,7 +1956,7 @@ static int start_chat_turn(Link *l, const char *json, size_t len, bool voice)
     HeaderView hdrs[4];
     size_t nh = 0;
     hdrs[nh++] = {StringView("x-request-id"), StringView(req_id)};
-    hdrs[nh++] = {StringView("x-app-id"), StringView(WEB_APP_ID)};
+    hdrs[nh++] = {StringView("x-app-id"), StringView(l->device.active() ? "musegadget" : WEB_APP_ID)};
     hdrs[nh++] = {StringView("Content-Type"), StringView("application/json")};
 
     if (l->post) { free_stream(l,l->post); l->post = 0; }
@@ -2163,7 +2243,7 @@ extern "C" int muse_list_chats(void)
     HeaderView hdrs[3];
     size_t nh = 0;
     hdrs[nh++] = {StringView("x-request-id"), StringView(req_id)};
-    hdrs[nh++] = {StringView("x-app-id"), StringView(WEB_APP_ID)};
+    hdrs[nh++] = {StringView("x-app-id"), StringView(l->device.active() ? "musegadget" : WEB_APP_ID)};
     hdrs[nh++] = {StringView("accept"), StringView("application/json")};
     int64_t id = open_stream(l, SK_LIST, "GET", "/api/session/list?include_peer_sidechats=true",
                              hdrs, nh, "", 0, true);
@@ -2192,7 +2272,7 @@ extern "C" int muse_fetch_history(int limit)
     HeaderView hdrs[3];
     size_t nh = 0;
     hdrs[nh++] = {StringView("x-request-id"), StringView(req_id)};
-    hdrs[nh++] = {StringView("x-app-id"), StringView(WEB_APP_ID)};
+    hdrs[nh++] = {StringView("x-app-id"), StringView(l->device.active() ? "musegadget" : WEB_APP_ID)};
     hdrs[nh++] = {StringView("accept"), StringView("application/json")};
     char path[192];
     if (l->chat_id[0])
