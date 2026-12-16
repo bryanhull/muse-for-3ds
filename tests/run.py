@@ -37,7 +37,7 @@ def main():
             else:
                 extras = [root/"third_party/mbedtls/library"/(x+".c") for x in ("base64","constant_time","sha1","platform_util")] if group=="framing" else []
                 build("cc","-std=gnu11","-O2",*include,HERE/(group+".c"),*extras,"-lm","-o",exe)
-            for mode in ([[],["failure"],["normal"],["logout"]] if group=="ptt" else [[]]):
+            for mode in ([[],["failure"],["normal"],["logout"],["fallback"]] if group=="ptt" else [[]]):
                 test = subprocess.run([str(exe),*mode],cwd=d)
                 if test.returncode:
                     failed.append(" ".join([group,*mode]))

@@ -119,6 +119,17 @@ static void on_heard(const char *text)
 
 static void on_chat_changed(const char *session_id, const char *title, int is_side)
 {
+    // An established side chat can disappear during resubscription.
+    // Never offer its draft to the main chat. The initial main-chat callback
+    // from muse_connect runs before connected is set and must preserve it.
+    if (!is_side && g_ui.connected && resume_side) {
+        speech_stop();
+        memset(draft,0,sizeof draft);
+        resume_side = 0;
+        ui_history_clear();
+        ui_stream_reset();
+        ui_toast("Chat unavailable. Back to main.",net_now_ms());
+    }
     if (!is_side) g_side_new = 0;
     ui_chat_set_active(session_id, title, is_side, is_side && g_side_new);
     filelog("chat changed");

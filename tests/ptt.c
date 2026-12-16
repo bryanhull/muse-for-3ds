@@ -104,6 +104,18 @@ int muse_send_voice(const int16_t *pcm,size_t samples) {
 }
 int main(int argc,char**argv) {
    const char *mode = argc>1 ? argv[1] : "picker";
+   if (!strcmp(mode,"fallback")) {
+       resume_side=1;
+       strcpy(draft,"side draft");
+       on_chat_changed("","Main chat",0);
+       if (!draft[0] || !resume_side) return 1;
+       g_ui.connected=1;
+       ui_history_push(0,"side message");
+       on_chat_changed("","Main chat",0);
+       if (draft[0] || resume_side || s_hist_n) return 1;
+       puts("PASS deleted side chat cannot transfer its draft to main");
+       return 0;
+   }
    fail=!strcmp(mode,"failure");
    logout_test=!strcmp(mode,"logout");
    int normal=!strcmp(mode,"normal");
