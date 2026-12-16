@@ -7,6 +7,20 @@ the official Muse squiggle in a round logo pill, Jolly (Muse's default mascot)
 overlapping the "Muse / is responding…" header card, gray Muse bubbles and
 pale-blue user bubbles.
 
+![Muse for Nintendo 3DS](docs/screenshots/hero.png)
+
+## Screenshots
+
+All shots are rendered from `source/ui.c` itself at the 3DS's native
+400x240 / 320x240 screens (via the host preview harness, dressed up by
+`tools/make-screenshots.py`).
+
+| Sign in from your phone | Home | Chat |
+| --- | --- | --- |
+| ![Sign-in screen with QR code](docs/screenshots/signin.png) | ![Home screen with Jolly](docs/screenshots/home.png) | ![Chat with a streaming reply](docs/screenshots/chat.png) |
+| **Push-to-talk** — hold `L`/`R` to record a voice note | **Sideways mode** — hold the console sideways, `L`/`R` under your thumbs | **Auto-rotate** — `ZL` lets the screens follow how you hold it |
+| ![Recording a voice note](docs/screenshots/recording.png) | ![Sideways mode while recording](docs/screenshots/sideways.png) | ![Auto-rotate toggled on](docs/screenshots/autorotate.png) |
+
 ## Build
 
 ```
@@ -259,7 +273,9 @@ resources/ icon.png banner.png banner.wav muse-logo.svg (official Muse mark)
 tools/    make-font.py  (glyph atlas -> include/ui_atlas.h)
           make-logo.py  (Muse squiggle mark -> include/ui_logo.h)
           make-art.py   (Muse-branded icon/banner -> resources/)
+          make-screenshots.py (README shots -> docs/screenshots/)
           ui_preview/   (host-side preview of source/ui.c, see below)
+docs/     screenshots/  (README hero + feature shots)
 ```
 
 ## UI preview (no emulator needed)
@@ -274,7 +290,9 @@ bash tools/ui_preview/build.sh chat       # one scenario
 ```
 
 Frames are written to `tools/ui_preview/out/*.png` (top screen above bottom
-screen). Scenarios: `signin`, `home`, `thinking`, `chat`, `recording`, `voice`,
+screen). `python tools/make-screenshots.py` then composes the README images in
+`docs/screenshots/` (console mockups, shadows, hero banner) from those frames.
+Scenarios: `signin`, `home`, `thinking`, `chat`, `recording`, `voice`,
 `offline`, `autorotate`, plus rotated variants `*_cw` and `*_ccw`. Each rotated scenario also gets a
 `*_held.png` showing the screens as the player sees them while holding the
 console sideways (both panels upright, side by side). The preview stub mirrors
