@@ -19,6 +19,7 @@ typedef struct {
     int started;
     int have_ca;
     int have_drbg;
+    int read_timeout_ms; // how long a single socket read may wait (see tls_read_some)
 } tls_t;
 
 // Set up a TLS client connection over an already-connected TCP socket.

@@ -24,6 +24,11 @@ void ws_free(ws_t *ws)
     free(ws->rx);
     ws->rx = NULL;
     ws->rx_len = 0;
+    free(ws->frag);
+    ws->frag = NULL;
+    ws->frag_len = 0;
+    ws->frag_cap = 0;
+    ws->in_frag = 0;
 }
 
 int ws_connect(ws_t *ws, tls_t *tls, const char *host, const char *path,
@@ -177,16 +182,36 @@ static void ws_consume(ws_t *ws, size_t n)
     }
 }
 
+// Append bytes to the fragmented-message assembly buffer.
+static int ws_frag_append(ws_t *ws, const uint8_t *data, size_t len)
+{
+    if (ws->frag_len + len > ws->frag_cap) {
+        size_t want = ws->frag_cap ? ws->frag_cap : 4096;
+        while (want < ws->frag_len + len)
+            want *= 2;
+        if (want > WS_RX_CAP)
+            return -1;
+        uint8_t *p = (uint8_t *)realloc(ws->frag, want);
+        if (!p)
+            return -1;
+        ws->frag = p;
+        ws->frag_cap = want;
+    }
+    memcpy(ws->frag + ws->frag_len, data, len);
+    ws->frag_len += len;
+    return 0;
+}
+
 int ws_recv(ws_t *ws, uint8_t *buf, size_t cap, int timeout_ms)
 {
     uint32_t deadline = net_now_ms() + (uint32_t)(timeout_ms < 0 ? 0 : timeout_ms);
-    size_t total = 0;
-    int in_message = 0;
 
     for (;;) {
         int r = ws_ensure(ws, 2, deadline);
-        if (r <= 0)
-            return r == 0 ? (in_message ? -1 : 0) : -1;
+        if (r == 0)
+            return 0;   // timeout: buffered bytes stay put for the next call
+        if (r < 0)
+            return -1;
         uint8_t b0 = ws->rx[0];
         uint8_t b1 = ws->rx[1];
         int fin = (b0 & 0x80) != 0;
@@ -194,27 +219,32 @@ int ws_recv(ws_t *ws, uint8_t *buf, size_t cap, int timeout_ms)
         int masked = (b1 & 0x80) != 0;
         uint64_t plen = b1 & 0x7F;
         size_t hlen = 2;
-        if (plen == 126) {
-            r = ws_ensure(ws, 4, deadline);
-            if (r <= 0)
+        if (plen == 126 || plen == 127) {
+            size_t need = plen == 126 ? 4 : 10;
+            r = ws_ensure(ws, need, deadline);
+            if (r == 0)
+                return 0;
+            if (r < 0)
                 return -1;
-            plen = ((uint64_t)ws->rx[2] << 8) | ws->rx[3];
-            hlen = 4;
-        } else if (plen == 127) {
-            r = ws_ensure(ws, 10, deadline);
-            if (r <= 0)
-                return -1;
-            plen = 0;
-            for (int i = 0; i < 8; i++)
-                plen = (plen << 8) | ws->rx[2 + i];
-            hlen = 10;
+            if (plen == 126) {
+                plen = ((uint64_t)ws->rx[2] << 8) | ws->rx[3];
+            } else {
+                plen = 0;
+                for (int i = 0; i < 8; i++)
+                    plen = (plen << 8) | ws->rx[2 + i];
+            }
+            hlen = need;
         }
         if (masked)
             hlen += 4;
+        // A single frame must fit the receive buffer; the gateway chunks its
+        // events well below this (16 KiB body chunks).
         if (plen > WS_RX_CAP - hlen)
             return -1;
         r = ws_ensure(ws, hlen + (size_t)plen, deadline);
-        if (r <= 0)
+        if (r == 0)
+            return 0;   // partial frame: keep it buffered and resume next call
+        if (r < 0)
             return -1;
 
         uint8_t mask[4] = {0, 0, 0, 0};
@@ -237,28 +267,70 @@ int ws_recv(ws_t *ws, uint8_t *buf, size_t cap, int timeout_ms)
             continue;
         }
         if (opcode == 0x8) {
+            // close: remember status code + reason for diagnostics
             ws->closed = 1;
+            ws->close_code = 0;
+            ws->close_reason[0] = '\0';
+            if (plen >= 2) {
+                ws->close_code = ((int)payload[0] << 8) | payload[1];
+                size_t rn = (size_t)plen - 2;
+                if (rn > sizeof(ws->close_reason) - 1)
+                    rn = sizeof(ws->close_reason) - 1;
+                for (size_t i = 0; i < rn; i++) {
+                    uint8_t c = payload[2 + i];
+                    ws->close_reason[i] = (c >= 0x20 && c < 0x7F) ? (char)c : '?';
+                }
+                ws->close_reason[rn] = '\0';
+            }
             ws_consume(ws, hlen + (size_t)plen);
             return -1;
         }
         if (opcode == 0x2 || opcode == 0x1) {
-            in_message = 1;
-            total = 0;
-        } else if (opcode == 0x0) {
-            if (!in_message)
+            if (ws->in_frag) {
+                // New data frame while a fragmented message was open: drop it.
+                ws->in_frag = 0;
+                ws->frag_len = 0;
+            }
+            if (fin) {
+                if (plen > cap) {
+                    ws_consume(ws, hlen + (size_t)plen);
+                    return -3;
+                }
+                memcpy(buf, payload, (size_t)plen);
+                ws_consume(ws, hlen + (size_t)plen);
+                return (int)plen;
+            }
+            if (ws_frag_append(ws, payload, (size_t)plen) != 0) {
+                ws_consume(ws, hlen + (size_t)plen);
                 return -1;
+            }
+            ws->in_frag = 1;
+            ws_consume(ws, hlen + (size_t)plen);
+            continue;
+        } else if (opcode == 0x0) {
+            if (!ws->in_frag) {
+                ws_consume(ws, hlen + (size_t)plen);
+                return -1;
+            }
+            if (ws_frag_append(ws, payload, (size_t)plen) != 0) {
+                ws_consume(ws, hlen + (size_t)plen);
+                ws->in_frag = 0;
+                ws->frag_len = 0;
+                return -1;
+            }
+            ws_consume(ws, hlen + (size_t)plen);
+            if (!fin)
+                continue;
+            size_t n = ws->frag_len;
+            ws->in_frag = 0;
+            ws->frag_len = 0;
+            if (n > cap)
+                return -3;
+            memcpy(buf, ws->frag, n);
+            return (int)n;
         } else {
             ws_consume(ws, hlen + (size_t)plen);
             continue;
         }
-        if (total + (size_t)plen > cap) {
-            ws_consume(ws, hlen + (size_t)plen);
-            return -3;
-        }
-        memcpy(buf + total, payload, (size_t)plen);
-        total += (size_t)plen;
-        ws_consume(ws, hlen + (size_t)plen);
-        if (fin)
-            return (int)total;
     }
 }

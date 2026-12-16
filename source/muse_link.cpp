@@ -1131,7 +1131,13 @@ extern "C" int muse_poll(int timeout_ms)
     if (n == 0)
         return 0;
     if (n < 0) {
-        cb_log("connection closed by gateway");
+        if (n == -3)
+            cb_log("gateway frame larger than receive buffer");
+        else if (l->ws.closed)
+            cb_log("connection closed by gateway (code %d%s%s)", l->ws.close_code,
+                   l->ws.close_reason[0] ? " " : "", l->ws.close_reason);
+        else
+            cb_log("connection closed by gateway");
         set_status(l, MUSE_STATUS_ERROR, "disconnected");
         muse_disconnect();
         return -1;

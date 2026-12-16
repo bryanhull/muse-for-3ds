@@ -50,7 +50,9 @@ static int bio_send(void *ctx, const unsigned char *buf, size_t len)
 static int bio_recv(void *ctx, unsigned char *buf, size_t len)
 {
     tls_t *t = (tls_t *)ctx;
-    int n = net_read_some(t->fd, buf, len, 15000);
+    // Wait at most read_timeout_ms: tls_read_some() lowers it to the caller's
+    // budget so a poll-driven read never stalls the UI loop for 15 seconds.
+    int n = net_read_some(t->fd, buf, len, t->read_timeout_ms);
     if (n == 0)
         return MBEDTLS_ERR_SSL_WANT_READ;
     if (n < 0)
@@ -64,6 +66,7 @@ int tls_connect(tls_t *t, int fd, const char *hostname)
 
     memset(t, 0, sizeof(*t));
     t->fd = fd;
+    t->read_timeout_ms = 15000; // handshake / blocking reads before the poll loop
     mbedtls_ssl_init(&t->ssl);
     mbedtls_ssl_config_init(&t->conf);
     mbedtls_x509_crt_init(&t->ca);
@@ -160,14 +163,21 @@ int tls_write_all(tls_t *t, const void *buf, size_t len, int timeout_ms)
 int tls_read_some(tls_t *t, void *buf, size_t len, int timeout_ms)
 {
     uint32_t start = net_now_ms();
+    if (timeout_ms < 0)
+        timeout_ms = 0;
     for (;;) {
+        // Give the socket read only what is left of the caller's budget, so
+        // e.g. ws_recv(..., 16) returns within ~16 ms when no data arrives.
+        int elapsed = (int)(net_now_ms() - start);
+        int remaining = timeout_ms - elapsed;
+        t->read_timeout_ms = remaining > 1 ? remaining : 1;
         int rc = mbedtls_ssl_read(&t->ssl, (unsigned char *)buf, len);
         if (rc > 0)
             return rc;
         if (rc == 0)
             return -1;
         if (rc == MBEDTLS_ERR_SSL_WANT_READ || rc == MBEDTLS_ERR_SSL_WANT_WRITE) {
-            if ((int32_t)(net_now_ms() - start) >= timeout_ms)
+            if ((int)(net_now_ms() - start) >= timeout_ms)
                 return 0;
             continue;
         }

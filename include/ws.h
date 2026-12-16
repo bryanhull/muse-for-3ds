@@ -13,6 +13,12 @@ typedef struct {
     uint8_t *rx;      // buffered raw bytes from the TLS stream
     size_t rx_len;
     int closed;
+    int close_code;        // WebSocket close status code (0 if none received)
+    char close_reason[124]; // close reason text (printable, NUL-terminated)
+    uint8_t *frag;         // fragmented data message being assembled
+    size_t frag_len;
+    size_t frag_cap;
+    int in_frag;
 } ws_t;
 
 // Perform the WebSocket upgrade on an open TLS connection.
@@ -32,8 +38,9 @@ int ws_send_binary(ws_t *ws, const uint8_t *data, size_t len);
 int ws_send_ping(ws_t *ws);
 
 // Receive one complete data message (reassembling continuation frames).
-// Returns >0 payload length copied into buf, 0 on timeout, -1 on close/error,
-// -3 if the message does not fit in cap.
+// Returns >0 payload length copied into buf, 0 on timeout (any partially
+// received frame stays buffered and is resumed on the next call), -1 on
+// close/error, -3 if the message does not fit in cap.
 int ws_recv(ws_t *ws, uint8_t *buf, size_t cap, int timeout_ms);
 
 #endif
