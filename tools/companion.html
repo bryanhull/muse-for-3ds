@@ -1,0 +1,191 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline' 'self' file:; media-src blob:; img-src data:; base-uri 'none'; form-action http://*:8080">
+<title>Muse for 3DS · LAN setup</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#f5f7fc;color:#171c28;font:16px/1.45 system-ui,sans-serif}
+main{max-width:490px;margin:auto;padding:32px 20px}
+header{display:flex;align-items:center;gap:10px;font-weight:640}
+svg{background:#0867d5;border-radius:14px;padding:9px}
+h1{font-size:30px;letter-spacing:-1px;margin:22px 0 4px}
+p{color:#505972;margin:0 0 16px}
+section,form{background:#fff;border-radius:22px;padding:22px;margin:20px 0;box-shadow:0 4px 16px #15345709}
+label,summary{display:block;font-weight:600;font-size:14px;margin-bottom:6px}
+summary{cursor:pointer;color:#075dbb;margin:0 0 14px}
+input,button{width:100%;font:inherit;padding:12px 14px;border-radius:13px}
+input{border:1px solid #d5dce9;margin-bottom:16px;min-width:0}
+button{background:#0765ce;color:#fff;border:none;font-weight:620;cursor:pointer}
+button:disabled{opacity:.6}
+button.secondary{background:#e8f3ff;color:#005cb9;margin-bottom:12px}
+button:hover{filter:brightness(.96)}
+:focus-visible{outline:3px solid #64a6ff;outline-offset:2px}
+small{display:block;font-size:13px;color:#505972}
+video{width:100%;border-radius:12px}
+output{color:#065cca;display:block;text-align:center;font:700 42px monospace;letter-spacing:5px;margin:18px}
+#msg{color:#a42437;font-size:14px}
+[hidden]{display:none}
+</style>
+<main>
+<header><svg viewBox="0 0 32 32" width="42" height="42" aria-hidden="true"><g fill="none" stroke="white" stroke-width="2.4"><rect x="3" y="3" width="26" height="13" rx="3"/><rect x="5" y="19" width="22" height="10" rx="3"/></g></svg>Muse for 3DS</header>
+<h1>Connect over LAN</h1>
+<p>Choose <b>Connect over LAN</b> on the console. Keep both devices on the same private Wi-Fi.</p>
+<p id="msg" role="alert"></p>
+<form id="editor" autocomplete="off">
+<button class="secondary" type="button" id="scan" hidden>Scan console QR</button>
+<video autoplay playsinline muted hidden></video>
+<label for="target">Console QR text</label>
+<input id="target" placeholder="Paste the scanned text" type="password" autocomplete="off" maxlength="64">
+<details id="manual">
+<summary>Enter IP and key instead</summary>
+<label for="ip">Console IP</label>
+<input id="ip" inputmode="decimal" placeholder="192.168.1.42" maxlength="15">
+<label for="key">One-time key · both lines</label>
+<input id="key" type="password" placeholder="32 characters" autocomplete="off" maxlength="48">
+</details>
+<label for="session">Your Muse web session</label>
+<input type="password" id="session" autocomplete="off" placeholder="Raw hatch_sess value" maxlength="2047" required>
+<button id="send">Encrypt and send</button>
+</form>
+<section id="review" hidden>
+<strong>Check the console</strong>
+<output id="code"></output>
+<p>Only accept if these six digits match. Press A for this launch or X to save on the SD card. If no code appears, press B on the console and try the Python helper.</p>
+<button type="button" id="reset">Start over</button>
+</section>
+<small>Your browser encrypts the session before sending it to your console. This page cannot sign you into Muse. Use only a trusted copy and keep the QR and session private.</small>
+<noscript>JavaScript and Web Crypto are required.</noscript>
+</main>
+<script src="../third_party/jsqr/jsQR.js"></script>
+<script>
+"use strict";
+function destination(text) {
+    const parts = text.trim().split(":");
+    if (parts.length !== 4 || parts[0] !== "M3" || parts[1] !== "L")
+        throw Error("Scan the Connect over LAN code or enter both IP and key.");
+    const [,,ip,key] = parts;
+    const octets = ip.split(".");
+    const [a,b] = octets.map(Number);
+    if (octets.length!==4 || !octets.every(n=>/^(0|[1-9][0-9]{0,2})$/.test(n) && +n<=255) ||
+        !(a===10 || (a===192 && b===168) || (a===172 && b>=16 && b<=31)))
+        throw Error("Check the private IPv4 address on your console.");
+    if (!/^[0-9a-fA-F]{32}$/.test(key)) throw Error("Enter both lines of the key.");
+    return {ip, bytes:Uint8Array.from(key.match(/../g), n=>parseInt(n,16))};
+}
+
+async function encrypt(target, session) {
+    const {ip,bytes}=destination(target);
+    if (!/^[A-Za-z0-9_.~%=+/-]{16,2047}$/.test(session)) throw Error("Check your raw session value.");
+    const key=await crypto.subtle.importKey("raw",bytes,"AES-GCM",false,["encrypt"]);
+    const iv=crypto.getRandomValues(new Uint8Array(12));
+    const code=String(crypto.getRandomValues(new Uint32Array(1))[0]%1000000).padStart(6,"0");
+    const encoder=new TextEncoder();
+    const sealed=await crypto.subtle.encrypt({
+        name:"AES-GCM",iv,additionalData:encoder.encode("M3:L")
+    },key,encoder.encode(JSON.stringify({session,code})));
+    const packet=[...iv,...new Uint8Array(sealed)].map(n=>n.toString(16).padStart(2,"0")).join("");
+    return {ip,packet,code};
+}
+
+const el=id=>document.getElementById(id);
+const video=document.querySelector("video");
+const scan=el("scan");
+const editor=el("editor");
+const msg=el("msg");
+function stop() {
+    video.srcObject?.getTracks().forEach(t=>t.stop());
+    video.srcObject=null;
+    video.hidden=true;
+    scan.textContent="Scan console QR";
+}
+function clear() {
+    stop();
+    editor.reset();
+    el("target").previousElementSibling.textContent="Console QR text";
+    el("code").textContent="";
+    msg.textContent="";
+    el("review").hidden=true;
+    editor.hidden=!available;
+}
+window.addEventListener("pagehide",clear);
+el("reset").onclick=clear;
+const available=window.isSecureContext && crypto.subtle &&
+    (location.protocol==="file:" || ["127.0.0.1","localhost"].includes(location.hostname));
+if (!available) {
+    msg.textContent="Open the downloaded HTML file in a browser with Web Crypto or use companion.py lan.";
+    editor.hidden=true;
+}
+function readFrame(frame) {
+    const canvas=document.createElement("canvas");
+    const scale=Math.min(1,800/Math.max(frame.videoWidth,frame.videoHeight));
+    canvas.width=Math.round(frame.videoWidth*scale);
+    canvas.height=Math.round(frame.videoHeight*scale);
+    const ctx=canvas.getContext("2d",{willReadFrequently:true});
+    ctx.drawImage(frame,0,0,canvas.width,canvas.height);
+    const pixels=ctx.getImageData(0,0,canvas.width,canvas.height);
+    return jsQR(pixels.data,canvas.width,canvas.height,{inversionAttempts:"dontInvert"})?.data;
+}
+scan.hidden=!(navigator.mediaDevices && (window.jsQR || window.BarcodeDetector));
+scan.onclick=async()=>{
+    if (video.srcObject) { stop(); return; }
+    msg.textContent="";
+    try {
+        const detector=window.jsQR ? null : new BarcodeDetector({formats:["qr_code"]});
+        const stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:"environment"}});
+        video.srcObject=stream;
+        video.hidden=false;
+        scan.textContent="Stop camera";
+        await video.play();
+        const until=Date.now()+45000;
+        while (video.srcObject===stream && Date.now()<until) {
+            const text=detector ? (await detector.detect(video))[0]?.rawValue : readFrame(video);
+            if (text && video.srcObject===stream) {
+                const {ip}=destination(text);
+                el("target").value=text;
+                el("manual").open=false;
+                el("target").previousElementSibling.textContent="Scanned console · "+ip;
+                el("session").focus();
+                break;
+            }
+            await new Promise(r=>setTimeout(r,150));
+        }
+    } catch {
+        msg.textContent="Camera unavailable or wrong QR. Paste the LAN code or enter IP and key.";
+    } finally { stop(); }
+};
+editor.onsubmit=async event=>{
+    event.preventDefault();
+    if (!available) return;
+    stop();
+    el("send").disabled=true;
+    msg.textContent="";
+    try {
+        const address=el("manual").open ?
+            "M3:L:"+el("ip").value.trim()+":"+el("key").value.replace(/\s/g,"") : el("target").value;
+        const result=await encrypt(address,el("session").value.trim());
+        // Native form navigation avoids reading a private origin. Only encrypted
+        // data has a field name. A 204 reply leaves the comparison code visible.
+        const post=document.createElement("form");
+        post.method="POST";
+        post.action="http://"+result.ip+":8080/setup";
+        post.hidden=true;
+        const input=document.createElement("input");
+        input.type="hidden";
+        input.name="packet";
+        input.value=result.packet;
+        post.append(input);
+        document.body.append(post);
+        clear();
+        editor.hidden=true;
+        el("review").hidden=false;
+        el("code").textContent=result.code;
+        post.submit();
+    } catch (error) {
+        msg.textContent=error.message;
+    } finally { el("send").disabled=false; }
+};
+</script>
+</html>

@@ -4,19 +4,23 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <strings.h>
+#include "mbedtls/sha1.h"
+#include "mbedtls/base64.h"
 #include "ws.h"
 #include "net.h"
 #include "platform.h"
 
 static int ws_send_frame(ws_t *ws, uint8_t opcode, const uint8_t *data, size_t len);
 
-static uint32_t ws_rand32(void)
+static int ws_rand32(uint32_t *mask)
 {
     unsigned char b[4] = {0};
     size_t olen = 0;
     if (mbedtls_hardware_poll(NULL, b, sizeof(b), &olen) != 0 || olen != 4)
-        return (uint32_t)net_now_ms() * 2654435761u;
-    return (uint32_t)b[0] | ((uint32_t)b[1] << 8) | ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
+        return -1;
+    *mask = (uint32_t)b[0] | ((uint32_t)b[1] << 8) | ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
+    return 0;
 }
 
 void ws_free(ws_t *ws)
@@ -31,31 +35,48 @@ void ws_free(ws_t *ws)
     ws->in_frag = 0;
 }
 
-int ws_connect(ws_t *ws, tls_t *tls, const char *host, const char *path,
-               const char *extra_headers, int timeout_ms)
+static int header_has(const char *head,const char *key,const char *value,int exact)
 {
-    memset(ws, 0, sizeof(*ws));
-    ws->tls = tls;
-    ws->rx = (uint8_t *)malloc(WS_RX_CAP);
-    if (!ws->rx)
-        return -1;
+    size_t n=strlen(key), want=strlen(value);
+    const char *p=head;
+    while ((p=strstr(p,"\r\n"))) {
+        p+=2;
+        if (strncasecmp(p,key,n) || p[n]!=':') continue;
+        p+=n+1;
+        for (;;) {
+            p+=strspn(p," \t");
+            const char *end=p+strcspn(p,",\r\n");
+            const char *trim=end;
+            while (trim>p && (trim[-1]==' ' || trim[-1]=='\t')) --trim;
+            if ((size_t)(trim-p)==want && (exact ? !memcmp(p,value,want) :
+                !strncasecmp(p,value,want))) return !exact || *end!=',';
+            if (*end!=',' || exact) return 0;
+            p=end+1;
+        }
+    }
+    return 0;
+}
 
-    char req[2048];
-    int n = snprintf(req, sizeof(req),
-                     "GET %s HTTP/1.1\r\n"
-                     "Host: %s\r\n"
-                     "Upgrade: websocket\r\n"
-                     "Connection: Upgrade\r\n"
-                     "Sec-WebSocket-Version: 13\r\n"
-                     "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
-                     "%s"
-                     "\r\n",
-                     path, host, extra_headers ? extra_headers : "");
-    if (n <= 0 || (size_t)n >= sizeof(req))
-        return -1;
-
-    if (tls_write_all(tls, req, (size_t)n, timeout_ms) < 0)
-        return -1;
+static int upgrade(ws_t *ws, tls_t *tls, const char *host, const char *path,
+                   const char *extra_headers, int timeout_ms)
+{
+    unsigned char nonce[16], key[64], digest[20], accept[32];
+    size_t got;
+    if (mbedtls_hardware_poll(NULL,nonce,sizeof nonce,&got) || got!=sizeof nonce ||
+        mbedtls_base64_encode(key, sizeof key,&got,nonce,sizeof nonce)) return -1;
+    memcpy(key+24,"258EAFA5-E914-47DA-95CA-C5AB0DC85B11",36);
+    if (mbedtls_sha1(key,60,digest) ||
+        mbedtls_base64_encode(accept,sizeof accept,&got,digest,sizeof digest)) return -1;
+    key[24]=0;
+    size_t cap=strlen(path)+strlen(host)+(extra_headers?strlen(extra_headers):0)+256;
+    char *req=malloc(cap);
+    if (!req) return -1;
+    int n=snprintf(req,cap,"GET %s HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\n"
+        "Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: %s\r\n%s\r\n",
+        path,host,key,extra_headers?extra_headers:"");
+    int ok=n>0 && (size_t)n<cap && tls_write_all(tls,req,(size_t)n,timeout_ms)==n;
+    free(req);
+    if (!ok) return -1;
 
     // Read the response head.
     uint32_t deadline = net_now_ms() + (uint32_t)timeout_ms;
@@ -85,13 +106,17 @@ int ws_connect(ws_t *ws, tls_t *tls, const char *host, const char *path,
             return -1;
     }
 
-    ws->rx[head_end < WS_RX_CAP ? head_end : WS_RX_CAP - 1] = 0;
+    ws->rx[head_end-2]=0;
     int status = 0;
     if (strncmp((const char *)ws->rx, "HTTP/", 5) == 0) {
         const char *sp = strchr((const char *)ws->rx, ' ');
         if (sp)
             status = atoi(sp + 1);
     }
+    if (status == 101 &&
+        (!header_has((char*)ws->rx,"Upgrade","websocket",0) ||
+         !header_has((char*)ws->rx,"Connection","upgrade",0) ||
+         !header_has((char*)ws->rx,"Sec-WebSocket-Accept",(char*)accept,1))) return -1;
     // Shift any leftover bytes (an early server frame) to the front.
     if (head_end < ws->rx_len) {
         memmove(ws->rx, ws->rx + head_end, ws->rx_len - head_end);
@@ -102,6 +127,18 @@ int ws_connect(ws_t *ws, tls_t *tls, const char *host, const char *path,
     if (status != 101)
         return status > 0 ? status : -1;
     return 0;
+}
+
+int ws_connect(ws_t *ws,tls_t *tls,const char *host,const char *path,
+               const char *extra_headers,int timeout_ms)
+{
+    memset(ws,0,sizeof(*ws));
+    ws->tls=tls;
+    ws->rx=malloc(WS_RX_CAP);
+    if (!ws->rx) return -1;
+    int rc=upgrade(ws,tls,host,path,extra_headers,timeout_ms);
+    if (rc) ws_free(ws);
+    return rc;
 }
 
 int ws_send_binary(ws_t *ws, const uint8_t *data, size_t len)
@@ -128,7 +165,8 @@ static int ws_send_frame(ws_t *ws, uint8_t opcode, const uint8_t *data, size_t l
             hdr[2 + i] = (uint8_t)((uint64_t)len >> (56 - 8 * i));
         hlen = 10;
     }
-    uint32_t mask = ws_rand32();
+    uint32_t mask;
+    if (ws_rand32(&mask)) return -1;
     memcpy(hdr + hlen, &mask, 4);
     hlen += 4;
 
@@ -189,8 +227,8 @@ static int ws_frag_append(ws_t *ws, const uint8_t *data, size_t len)
         size_t want = ws->frag_cap ? ws->frag_cap : 4096;
         while (want < ws->frag_len + len)
             want *= 2;
-        if (want > WS_RX_CAP)
-            return -1;
+        if (want > WS_RX_CAP) want=WS_RX_CAP;
+        if (ws->frag_len + len > want) return -1;
         uint8_t *p = (uint8_t *)realloc(ws->frag, want);
         if (!p)
             return -1;
@@ -256,6 +294,7 @@ int ws_recv(ws_t *ws, uint8_t *buf, size_t cap, int timeout_ms)
                 payload[i] ^= mask[i & 3];
         }
 
+        ws->last_data_ms = net_now_ms();
         if (opcode == 0x9) {
             // ping -> pong
             ws_send_frame(ws, 0xA, payload, (size_t)plen);

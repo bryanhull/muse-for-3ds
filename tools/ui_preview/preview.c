@@ -93,9 +93,9 @@ static void fill_screen(float *screen, int w, int h, u32 clr)
 // stub API
 // ---------------------------------------------------------------------------
 
-void C3D_Init(int cmd_buf_size) { (void)cmd_buf_size; }
+int C3D_Init(int cmd_buf_size) { (void)cmd_buf_size; return 1; }
 void C3D_Fini(void) {}
-void C2D_Init(int max_objects) { (void)max_objects; }
+int C2D_Init(int max_objects) { (void)max_objects; return 1; }
 void C2D_Prepare(void) {}
 void C2D_Fini(void) {}
 
@@ -440,7 +440,6 @@ static void begin_state(ui_state_t *st, int status, const char *detail, int conn
     st->connected = connected;
     st->signin_active = signin;
     st->have_cookie = have_cookie;
-    snprintf(st->signin_url, sizeof(st->signin_url), "http://192.168.1.42:8080/");
     ui_history_clear();
     ui_stream_reset();
 }
@@ -473,15 +472,35 @@ int main(int argc, char **argv)
     if (argc > 2)
         g_out_dir = argv[2];
 
-    ui_init();
+    if (!ui_init()) return 1;
     ui_state_t st;
 
-    // 1. sign-in screen (QR + steps)
+    // 1. sign-in screen (SD setup)
     begin_state(&st, MUSE_STATUS_IDLE, "starting...", 0, 1, 0);
     snprintf(st.last_log, sizeof(st.last_log), "sign-in page ready");
     render("signin", &st, 1000);
     render_rot("signin_cw", &st, 1000, 1);
     render_rot("signin_ccw", &st, 1000, 2);
+    st.setup.screen=SETUP_WAIT;
+    st.setup.seconds=600;
+    strcpy(st.setup.ip,"192.168.1.42");
+    // Non-production fixture for testing QR readability.
+    strcpy(st.setup.qr,"M3:P:192.168.1.42:00112233445566778899AABBCCDDEEFF");
+    render("pair",&st,1000);
+    render_rot("pair_cw",&st,1000,1);
+    render_rot("pair_ccw",&st,1000,2);
+    st.setup.option=SETUP_LAN;
+    st.setup.qr[3]='L';
+    render("lan",&st,1000);
+    st.setup.screen=SETUP_CONFIRM;
+    strcpy(st.setup.code,"482917");
+    st.setup.seconds=55;
+    render("confirm",&st,1000);
+    render_rot("confirm_ccw",&st,1000,2);
+    st.setup.option=SETUP_SD;
+    st.setup.screen=SETUP_CARD;
+    render("sd",&st,1000);
+
 
     // 2. home, connected and idle
     begin_state(&st, MUSE_STATUS_READY, "online", 1, 0, 1);
@@ -622,6 +641,18 @@ int main(int argc, char **argv)
     ui_chat_set_active("", "Main chat", 0, 0);
     ui_chats_set(NULL, 0, 0, 1);
 
+    begin_state(&st,MUSE_STATUS_READY,"online",1,0,1);
+    ui_history_push(1,"The Moon travels around Earth about once a month. Its shape looks different each night because we see different portions of the sunlit half. Look for the thin crescent low in the west just after sunset.");
+    ui_draw(&st,5000);
+    ui_handle_touch(1,0,0,50,32);
+    ui_handle_touch(0,0,1,0,0);
+    render("reader",&st,5100);
+    render_rot("reader_cw",&st,5100,1);
+    render_rot("reader_ccw",&st,5100,2);
+    muse_choices_t q={.generation=1,.count=2,.label={"Show the phases","Tell me about eclipses"}};
+    ui_choices(&q);
+    render("choices",&st,5200);
+    render_rot("choices_cw",&st,5200,1);
     ui_shutdown();
     return 0;
 }

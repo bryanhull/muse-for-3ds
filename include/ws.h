@@ -13,6 +13,7 @@ typedef struct {
     uint8_t *rx;      // buffered raw bytes from the TLS stream
     size_t rx_len;
     int closed;
+    uint32_t last_data_ms;
     int close_code;        // WebSocket close status code (0 if none received)
     char close_reason[124]; // close reason text (printable, NUL-terminated)
     uint8_t *frag;         // fragmented data message being assembled

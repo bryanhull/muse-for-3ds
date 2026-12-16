@@ -37,9 +37,9 @@ typedef struct {
     float alpha[4];
 } C2D_ImageTint;
 
-void C3D_Init(int cmd_buf_size);
+int C3D_Init(int cmd_buf_size);
 void C3D_Fini(void);
-void C2D_Init(int max_objects);
+int C2D_Init(int max_objects);
 void C2D_Prepare(void);
 void C2D_Fini(void);
 int C3D_TexInit(C3D_Tex *tex, int w, int h, GPU_TEXCOLOR fmt);

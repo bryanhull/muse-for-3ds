@@ -45,6 +45,7 @@ fetch_makerom() {
     fi
     echo "  makerom    downloading..."
     curl -fLsS --max-time 180 -o "$TMP/mk.zip" "$MAKEROM_URL"
+    echo "88df4455e60556374e202d507f54ee03fac7493ec9554ab853157524b6d69db0  $TMP/mk.zip" | sha256sum -c -
     extract_zip "$TMP/mk.zip" "$TMP/mk"
     cp "$TMP/mk/makerom.exe" "$BIN/"
 }
@@ -56,6 +57,7 @@ fetch_bannertool() {
     fi
     echo "  bannertool downloading..."
     curl -fLsS --max-time 180 -o "$TMP/bt.zip" "$BANNERTOOL_URL"
+    echo "d0f277bd875e2ad411844378155d27afe124780fcccbd81d9a594e886e2dd3c4  $TMP/bt.zip" | sha256sum -c -
     extract_zip "$TMP/bt.zip" "$TMP/bt"
     # The zip nests the exe one directory deep, so find it rather than
     # hard-coding the release's folder name.
@@ -66,6 +68,4 @@ fetch_makerom
 fetch_bannertool
 
 echo
-echo "CIA tools in $BIN:"
-"$BIN/makerom.exe"    -help 2>&1 | head -1
-"$BIN/bannertool.exe"        2>&1 | head -1
+echo "CIA tools ready in $BIN"

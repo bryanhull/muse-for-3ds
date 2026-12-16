@@ -50,7 +50,18 @@ typedef struct {
     // square when the identity offers a jpeg rendition) and the identity's
     // updated_ms revision. Called only when the avatar changed.
     void (*on_avatar)(const uint8_t *jpeg, size_t len, int64_t updated_ms);
+    void (*on_failure)(const char *reason);
+    void (*on_revision)(const char *text, int from_last);
 } muse_callbacks_t;
+
+typedef struct {
+    unsigned generation;
+    int count;
+    char label[4][96];
+    char message[96], widget[96];
+} muse_choices_t;
+const muse_choices_t *muse_choices(void);
+int muse_select(int index, char *label, size_t cap);
 
 void muse_link_set_callbacks(const muse_callbacks_t *cbs);
 
@@ -58,6 +69,10 @@ void muse_link_set_callbacks(const muse_callbacks_t *cbs);
 // hatch_sess values are long opaque tokens (observed ~920 chars, URL-encoded
 // ":" included), so allow plenty of headroom everywhere a cookie is buffered.
 #define MUSE_COOKIE_MAX 2048
+// 1 available, 0 absent, -1 invalid device file.
+int muse_has_credentials(void);
+// Accept only a decrypted, locally confirmed transfer.
+int muse_import(const char *json, int gadget, int persist);
 int muse_cookie_valid(const char *cookie);
 int muse_cookie_load(char *out, size_t cap);   // 1 found, 0 missing
 int muse_cookie_save(const char *cookie);      // 0 ok, <0 error
@@ -66,11 +81,17 @@ int muse_cookie_save(const char *cookie);      // 0 ok, <0 error
 // Returns 0 ok; -1 auth rejected (401/403); -2 network/protocol error.
 int muse_web_signin(const char *cookie, char *err, size_t err_cap);
 
-// Full session connect (blocking): TLS -> WS upgrade -> Noise XX ->
-// POST /link-control -> link.register -> POST /chat/subscribe.
-// Returns 0 ok, -1 failure (err filled).
+// Advance one phase per frame until 0 (subscribing) or a negative error.
+// Individual HTTPS, TCP, TLS and upgrade operations are synchronous.
+#define MUSE_CONNECT_PENDING 1
 int muse_connect(char *err, size_t err_cap);
 void muse_disconnect(void);
+#define MUSE_AUTH_REJECTED (-10)
+int muse_forget(void);
+int muse_can_send(void);
+int muse_busy(void);
+void muse_forget_memory(void);
+
 
 // Pump inbound traffic for up to timeout_ms.
 // Returns 0 ok (including timeout), -1 connection lost.

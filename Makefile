@@ -16,10 +16,10 @@ include $(DEVKITARM)/3ds_rules
 #---------------------------------------------------------------------------------
 TARGET		:=	muse
 BUILD		:=	build
-SOURCES		:=	source third_party/cjson third_party/qrcode/src third_party/mbedtls/library \
+SOURCES		:=	source third_party/qrcode/src third_party/cjson third_party/mbedtls/library \
 			third_party/noise_core/src
 DATA		:=	data
-INCLUDES	:=	include third_party/cjson third_party/qrcode/src third_party/mbedtls/include \
+INCLUDES	:=	include third_party/qrcode/src third_party/cjson third_party/mbedtls/include \
 			third_party/noise_core/include third_party/stb
 GRAPHICS	:=	gfx
 GFXBUILD	:=	$(BUILD)
@@ -45,7 +45,7 @@ MBEDTLS_CONFIG	:=	-DMBEDTLS_CONFIG_FILE='"muse_mbedtls_config.h"'
 
 CFLAGS	+=	$(INCLUDE) -D__3DS__ $(MBEDTLS_CONFIG)
 
-CXXFLAGS	:= $(CFLAGS) -fno-rtti -fno-exceptions -std=gnu++17
+CXXFLAGS	:= $(filter-out -std=gnu11,$(CFLAGS)) -fno-rtti -fno-exceptions -std=gnu++17
 
 ASFLAGS	:=	-g $(ARCH)
 LDFLAGS	=	-specs=3dsx.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map)
@@ -209,7 +209,7 @@ $(CIA_BANNER):	$(CURDIR)/resources/banner.png $(CURDIR)/resources/banner.wav
 
 cia:	$(CIA_OUT)
 
-$(CIA_OUT):	$(OUTPUT).elf $(CIA_SMDH) $(CIA_BANNER) $(CIA_RSF)
+$(CIA_OUT):	all $(CIA_SMDH) $(CIA_BANNER) $(CIA_RSF)
 	@$(MAKEROM) -f cia -target t \
 		-elf $(OUTPUT).elf -rsf $(CIA_RSF) \
 		-icon $(CIA_SMDH) -banner $(CIA_BANNER) \

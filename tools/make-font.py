@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Bake a small anti-aliased glyph atlas (LA8) for the citro2d UI.
 
-Renders a handful of Segoe UI sizes into one 512x256 atlas and emits
+Renders a handful of Segoe UI sizes into one 512x512 atlas and emits
 include/ui_atlas.h with pixel data + per-glyph metrics.
 """
 import os
@@ -17,9 +17,12 @@ FONTS = [
 ]
 
 EXTRA = [0x2026, 0x2022, 0x2014, 0x2019, 0x201C, 0x201D, 0x00D7, 0x2192, 0x25B6, 0x25BC]
+# Latin-1 plus common punctuation from pasted text and model replies.
+EXTRA.extend(cp for cp in range(0xA0, 0x100) if cp not in EXTRA)
+EXTRA.extend([0x2013, 0x2018, 0x20AC, 0x0152, 0x0153, 0x0178])
 CODEPOINTS = list(range(32, 127)) + EXTRA
 
-ATLAS_W, ATLAS_H = 512, 256
+ATLAS_W, ATLAS_H = 512, 512
 PAD = 1
 
 atlas = Image.new("L", (ATLAS_W, ATLAS_H), 0)

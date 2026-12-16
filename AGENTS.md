@@ -124,7 +124,7 @@ Asset generators:
 
 | Script | Output | Notes |
 |---|---|---|
-| `python tools/make-font.py` | `include/ui_atlas.h` | Bakes Segoe UI 11/14/13b/17b/23b into a 512x256 LA8 atlas. Codepoints are ASCII 32..126 plus `EXTRA`; add any new symbol (ellipsis, arrows, bullets, etc.) to `EXTRA` and regenerate. Font paths are hardcoded to Windows fonts. |
+| `python tools/make-font.py` | `include/ui_atlas.h` | Bakes Segoe UI 11/14/13b/17b/23b into a 512x512 LA8 atlas. Codepoints are ASCII 32..126 plus `EXTRA`; add any new symbol (ellipsis, arrows, bullets, etc.) to `EXTRA` and regenerate. Font paths are hardcoded to Windows fonts. |
 | `python tools/make-logo.py` | `include/ui_logo.h` | Rasterises `resources/muse-logo.svg` into a 64x64 LA8 mask. |
 | `python tools/make-art.py` (`make art`) | `resources/icon.png`, `banner.png`, `banner.wav` | Draws Jolly's icon procedurally with Pillow; banner uses the earlier dark-blue styling. |
 | `python tools/make-screenshots.py` | `docs/screenshots/*.png` | Needs `preview.exe`; uses Segoe UI fonts and the Muse logo. |
@@ -142,24 +142,21 @@ Startup and control flow in `source/main.c`:
    write mode, `avatar_init()` (load cached avatar or fall back to Jolly),
    `platform_init()`, `voice_init()`, load `sdmc:/muse/autorotate.txt`, enable
    the accelerometer if auto-rotate was on, register link callbacks, `net_init()`.
-2. Load `sdmc:/muse/cookie.txt`. If present, attempt a blocking connect. If the
-   cookie is rejected, delete it. If not connected, start the LAN sign-in server
-   on port 8080 (`signin_server_start`) and show the QR/URL screen.
+2. Check `device.json`, then `once.txt` then `cookie.txt`. Consume a valid one-launch file before
+   authentication. Clear account state on explicit web session rejection.
 3. Main loop while `aptMainLoop()`: scan input, handle rotation/auto-rotate,
-   route keys and touch to the chat picker or chat view, poll the sign-in server
-   or pump the link, draw both screens with `ui_draw()`.
-4. Exit with `START`: disconnect, stop the sign-in server, `net_exit()`,
+   route keys and touch to the chat picker or chat view, pump the link, draw both screens with `ui_draw()`.
+4. Exit with `START`: disconnect, stop speech, `net_exit()`,
    `voice_shutdown()`, `motion_shutdown()`, `ui_shutdown()`, close the log and
    `gfxExit()`.
 
 Sign-in and connection chain:
 
-- LAN sign-in page (`signin_server.c`): `GET /` serves the light-theme HTML form,
-  `POST /save` decodes the `cookie` form field, validates it with
-  `muse_cookie_valid()`, saves it to `sdmc:/muse/cookie.txt`, and returns 200 or
-  400. It is plain HTTP on the local network, has no authentication, and exists
-  only while the sign-in screen is active. `B` stops it. `signin_server_poll()`
-  is called every frame and returns 1 once a cookie was saved.
+- See SIGN-IN.md for the three setup methods. Never log QR material, device
+  credentials, session values or confirmation codes. Run `bash tests/transfer.sh`
+  on Linux for changes to either companion, encryption or socket framing.
+- The Linux companion pairs only. `source/device.cpp` fetches VMs and rotates
+  tokens using the gadget API. Keep the bearer out of device upgrade URLs.
 - Web chain (`muse_web_signin`): `GET https://muse.ai/api/session` with
   `Cookie: hatch_sess=<cookie>` returns `vm_id` and `endpoint_url`; then
   `POST https://muse.ai/api/hatch/token` with JSON
@@ -174,7 +171,7 @@ Sign-in and connection chain:
 - After the Noise session is established, the client opens a `POST /link-control`
   stream and sends `link.register`; it waits up to 15 seconds for the ack while
   polling. It then subscribes to the main chat (`POST /chat/subscribe`) and
-  enters READY. `muse_poll(16)` runs from the main loop, sends a WebSocket ping
+  enters READY. `muse_poll(3)` runs from the main loop, sends a WebSocket ping
   every 15 seconds, decodes inbound Noise service frames and dispatches them.
 
 Threading, state and ownership:
@@ -202,10 +199,10 @@ Threading, state and ownership:
 | `source/muse_link.cpp` | Web chain, gateway dial, Noise streams, link-control, chat events, voice upload, side chats, avatar fetch, cookie/node-id persistence. | Largest and most stateful file. Reset/cancel old streams before opening replacements. |
 | `include/muse_link.h` | Public link API, status enum, callbacks, chat/voice/avatar constants. | C-compatible header; keep `MUSE_COOKIE_MAX` at 2048 or larger. |
 | `source/net.c`, `include/net.h` | SOC init/exit, DNS, TCP connect, timed read/write, local IP, monotonic `net_now_ms()`. | `net_read_some` returns 0 on timeout, -1 on error/close. |
-| `source/tls.c`, `include/tls.h` | mbedTLS client with required certificate verification and CA chain from `ca_certs.h`. | `read_timeout_ms` bounds socket reads so `muse_poll(16)` does not freeze the UI. Never disable `MBEDTLS_SSL_VERIFY_REQUIRED`. |
+| `source/tls.c`, `include/tls.h` | mbedTLS client with required certificate verification and CA chain from `ca_certs.h`. | `read_timeout_ms` bounds socket reads so `muse_poll(3)` does not freeze the UI. Never disable `MBEDTLS_SSL_VERIFY_REQUIRED`. |
 | `source/http.c`, `include/http.h` | Minimal HTTPS/1.1 client, one request per fresh connection; handles `Content-Length` and chunked responses; URL encoding. | Used for the web chain only. Not a general streaming client. |
 | `source/ws.c`, `include/ws.h` | RFC 6455 masked client, ping, fragmented-message assembly, resumable partial frames. | Timeout must return 0 and preserve partial data, not report a close. Receive cap `WS_RX_CAP` = 160 KiB. |
-| `source/signin_server.c`, `include/signin_server.h` | Single-page LAN cookie form on port 8080. | Form parsing is deliberately small; invalid cookie returns 400 and leaves the page active. |
+| `source/speech.c` | Local reader playback. | Stop DSP before microphone capture. |
 | `source/sys_platform.c`, `include/platform.h` | mbedTLS entropy from `sslcGenerateRandomData`, wall clock and millisecond time from `osGetTime()`. | RTC must be correct on hardware or TLS certificate checks fail. |
 | `source/ui.c`, `include/ui.h` | citro2d rendering, light theme, Jolly/avatar drawing, glyph atlas and textures, chat history/scroll, input pill, recording bubble, toast, chat picker, touch handling. | See rendering rules. Layout has separate landscape and portrait geometry. |
 | `source/avatar.c`, `include/avatar.h` | Decode JPEG with `stb_image` (JPEG only), flood-fill white background, cache `avatar.jpg`/`avatar.txt`, update UI. | Image capped at 512 KiB and edges 16..512; corrupt cache is deleted. |
@@ -258,9 +255,7 @@ JSON (NDJSON); list/history/avatar bodies are buffered whole.
   instruction in `message`, `"output_modality":"text"`, optional `session_id`,
   then `items: [{"type":"file","mime_type":"audio/wav","filename":
   "voice_note.wav","data_base64":"<base64 WAV>"}]`. WAV is 44-byte RIFF header
-  plus mono 16-bit PCM at `MUSE_VOICE_RATE = 16364` Hz. Bodies up to 60,000
-  bytes are sent whole; larger bodies are split into 16,384-byte body chunks
-  (`WS_OUT_CAP` is 66,048 bytes).
+  plus mono 16-bit PCM at `MUSE_VOICE_RATE = 16364` Hz. Pump up to 3,072 raw bytes per tick.
 - Subscribe events (`{"type":"event","event":"...","payload":{...}}`):
   - `agent.status` / `task.status` drive the THINKING status while a turn is
     active.
@@ -306,8 +301,7 @@ JSON (NDJSON); list/history/avatar bodies are buffered whole.
 ## UI and rendering rules
 
 The interface is a light theme sampled from the Muse phone app. Palette tokens
-live at the top of `source/ui.c` (`COL_*`); the LAN sign-in page in
-`signin_server.c` and `tools/make-screenshots.py` mirror the same tokens, and
+live at the top of `source/ui.c` (`COL_*`); `tools/make-screenshots.py` mirror the same tokens, and
 `README.md` has the canonical colour table. If you change brand colours, update
 all of them together.
 
@@ -362,11 +356,11 @@ Controls (must stay in sync with `README.md`):
 
 | Input | Action |
 |---|---|
-| `A` | Compose and send a message; when signed out, start LAN sign-in |
+| `A` | Compose and send a message; when signed out, choose setup method |
 | `B` | Open chat picker (side chats); in picker, `A` opens, `B` closes |
 | `L` / `R` (hold) | Record a voice note while connected and not thinking; release sends |
 | `X` | Reconnect |
-| `Y` | Forget cookie and return to sign-in |
+| `Y` | Forget local account data and return to sign-in |
 | `SELECT` | Cycle manual rotation (upright -> CW -> CCW); turns auto-rotate off first if on |
 | `ZL` | Toggle accelerometer auto-rotate |
 | D-pad / Circle Pad / C-stick up-down | Scroll chat or picker, with hold-to-repeat; right jumps to newest |
@@ -392,9 +386,11 @@ On hardware, `sdmc:/` is the SD card root; on Azahar it is
 
 | File | Written by | Format / purpose |
 |---|---|---|
-| `cookie.txt` | Sign-in server / `muse_cookie_save` | Raw `hatch_sess` value, no `hatch_sess=` prefix or `;` suffix. Delete to force sign-in. |
+| `device.json` | `device.cpp` | Private gadget pairing. Never share the record, backup or temporary copy. |
+| `once.txt` | User | Session value consumed before network setup. |
+| `cookie.txt` | User | Raw `hatch_sess` value, no `hatch_sess=` prefix or `;` suffix. Delete to force sign-in. |
 | `node_id.txt` | `muse_link.cpp` | Persistent gadget node UUID (generated if absent/invalid). |
-| `app.log` | `main.c` | Diagnostics, truncated on every launch. Contains no cookie value, but may include chat transcript fragments via `heard:`; treat as private. |
+| `app.log` | `main.c` | Diagnostics, truncated on every launch. Keep transcripts and credentials out of logs and treat as private. |
 | `rotation.txt` | `ui_cycle_rotation` | Manual rotation `0`, `1` or `2`, restored by `ui_init`. |
 | `autorotate.txt` | `main.c` | Auto-rotate toggle `0` or `1`, restored at startup. |
 | `avatar.jpg` | `avatar.c` | Last fetched avatar JPEG (max 512 KiB). |
@@ -404,10 +400,9 @@ Important limits and timeouts:
 
 | Constant | Value | Where |
 |---|---|---|
-| Sign-in server port | `8080` | `SIGNIN_PORT` in `main.c` |
 | Cookie buffer | `MUSE_COOKIE_MAX = 2048` (valid length 16..2047; real cookies have been ~920 chars) | `muse_link.h` / `muse_link.cpp` |
 | Gateway | `hatch.metaaivm.com:443`, `/v1/noise`, `app_id=hatch-web` | `muse_link.cpp` |
-| Noise handshake / register / dial timeouts | 15 s each; registration polled every 150 ms | `muse_link.cpp` |
+| Noise handshake / register / dial timeouts | 15 s each; registration polled in 3 ms slices | `muse_link.cpp` |
 | WebSocket keepalive | Ping every 15 s | `muse_poll` |
 | Poll slice | `muse_poll(16)` from the main loop | `main.c` |
 | Outbound WS frame cap | 66,048 bytes | `WS_OUT_CAP` |
@@ -459,6 +454,13 @@ Where to change common things:
 | New glyph/symbol | `tools/make-font.py` `EXTRA`/`CODEPOINTS`; regenerate `include/ui_atlas.h`; rebuild preview and firmware |
 | New icon/banner art | `tools/make-art.py`; run `make art` / `bash build.sh art`; rebuild `.smdh`/`.cia`; optionally `tools/make-screenshots.py` |
 | New vendored library | add under `third_party/`, wire `SOURCES`/`INCLUDES` in `Makefile`, record upstream/licence in `THIRD_PARTY.md` |
+
+## Reader and recovery
+
+Tap a reply to pin a copy. Page with Up/Down, use Right for local speech
+and close with B. Invalidate choices when the message changes. Keep drafts
+in memory and never automatically resubmit after a transport error.
+Run `python tests/run.py .` with ziglang 0.15.2 for offline coverage.
 
 ## Verification
 

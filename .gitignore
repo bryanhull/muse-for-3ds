@@ -25,3 +25,21 @@ Thumbs.db
 Desktop.ini
 .DS_Store
 *.log
+
+# Local console data
+sdmc/
+cookie.txt
+once.txt
+node_id.txt
+avatar.jpg
+avatar.txt
+*.lst
+
+__pycache__/
+
+device.json
+device.json.new
+device.json.bak
+pairing.json
+sdk_token
+.venv/

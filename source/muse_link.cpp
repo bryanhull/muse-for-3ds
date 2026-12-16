@@ -9,9 +9,10 @@
 //                    (link.register / link.invoke / link.result) and the chat
 //                    streams (/chat/subscribe events, /chat/stream posts)
 //
-// All calls are cooperative: muse_connect() blocks through the handshake and
+// All calls are cooperative: muse_connect() advances one phase per call and
 // muse_poll() drains inbound frames from the UI loop.
 
+#include <cerrno>
 #include <algorithm>
 #include <cstdarg>
 #include <cstdio>
@@ -19,6 +20,8 @@
 #include <cstring>
 #include <string>
 #include <vector>
+#include <ctime>
+#include "device.hpp"
 
 #include <xplat/noise/core/ClientSession.h>
 #include <xplat/noise/core/MbedtlsCryptoBackend.h>
@@ -63,7 +66,9 @@ struct Link {
     char cookie[MUSE_COOKIE_MAX] = {0};
     char vm_id[160] = {0};
     char endpoint[300] = {0};
-    char token[1280] = {0};
+    Device device{};
+    bool rotated=false;
+    char token[4096] = {0};
     char notary[800] = {0};
     char node_id[64] = {0};
     char display_name[48] = "Muse 3DS";
@@ -81,6 +86,9 @@ struct Link {
     std::vector<uint8_t> wsOut, svcScratch, envScratch, tfScratch, srScratch, wsRx;
     std::vector<HeaderView> hdrStorage;
 
+    enum class Phase { Session, Token, Refresh, Fetch, Dial, TLS, Upgrade, Hello, Handshake, Register, Wait };
+    Phase phase = Phase::Session;
+    uint32_t phase_start = 0;
     bool connected = false;
     bool registered = false;
     char register_id[48] = {0};
@@ -115,6 +123,19 @@ struct Link {
     char turn_msg_id[96] = {0};
     std::string turn_text;
 
+
+    int64_t post = 0;
+    bool subscribed = false, failed = false, history_dirty = false;
+    uint32_t turn_start = 0, subscribe_start = 0, history_start = 0;
+    uint32_t last_rx = 0;
+    const uint8_t *voice_data = nullptr; // static take, owned until next capture
+    size_t voice_offset = 0, voice_bytes = 0;
+    uint8_t voice_header[44];
+
+    muse_choices_t choices{};
+    uint32_t choice_time = 0;
+    std::string answered;
+    std::vector<std::string> recent;
     int status = MUSE_STATUS_IDLE;
 };
 
@@ -129,12 +150,9 @@ static void cb_log(const char *fmt, ...)
 {
     if (!g_cb.on_log)
         return;
-    char buf[512];
-    va_list ap;
-    va_start(ap, fmt);
-    vsnprintf(buf, sizeof(buf), fmt, ap);
-    va_end(ap);
-    g_cb.on_log(buf);
+    // Never interpolate remote data, message IDs, titles or transcripts.
+    if (strchr(fmt, '%')) return;
+    g_cb.on_log(fmt);
 }
 
 static void set_status(Link *l, int status, const char *detail)
@@ -214,17 +232,42 @@ static void sanitize_cookie(const char *in, char *out, size_t cap)
     out[n] = '\0';
 }
 
+static char once[MUSE_COOKIE_MAX];
+static const char *ONCE_PATH = "sdmc:/muse/once.txt";
+extern "C" int muse_has_credentials(void)
+{
+    Device d{};
+    int stored=d.load();
+    if (stored) return stored;
+    char value[MUSE_COOKIE_MAX];
+    return muse_cookie_load(value,sizeof(value));
+}
+
 extern "C" int muse_cookie_load(char *out, size_t cap)
 {
-    FILE *f = fopen(COOKIE_PATH, "rb");
+    if (once[0]) {
+        if (strlen(once)>=cap) return 0;
+        strcpy(out,once);
+        return 1;
+    }
+    FILE *f = fopen(ONCE_PATH,"rb");
+    bool ephemeral = f != nullptr;
+    if (!f) f = fopen(COOKIE_PATH, "rb");
     if (!f)
         return 0;
-    char raw[MUSE_COOKIE_MAX];
+    char raw[MUSE_COOKIE_MAX + 1];
     size_t n = fread(raw, 1, sizeof(raw) - 1, f);
+    int invalid = ferror(f) || n >= MUSE_COOKIE_MAX;
     fclose(f);
+    if (invalid) return 0;
     raw[n] = '\0';
     sanitize_cookie(raw, out, cap);
-    return muse_cookie_valid(out) ? 1 : 0;
+    if (!muse_cookie_valid(out)) return 0;
+    if (ephemeral) {
+        if (remove(ONCE_PATH)) return 0;
+        strcpy(once,out);
+    }
+    return 1;
 }
 
 extern "C" int muse_cookie_save(const char *cookie)
@@ -236,9 +279,31 @@ extern "C" int muse_cookie_save(const char *cookie)
     FILE *f = fopen(COOKIE_PATH, "wb");
     if (!f)
         return -2;
-    fwrite(clean, 1, strlen(clean), f);
-    fclose(f);
+    bool ok = fwrite(clean, 1, strlen(clean), f) == strlen(clean);
+    if (fclose(f) || !ok) { remove(COOKIE_PATH); return -2; }
     return 0;
+}
+
+extern "C" int muse_import(const char *json, int gadget, int persist)
+{
+    // Do not silently replace a paired account or import over a failed erase.
+    Device current{};
+    if (current.load()!=0 || once[0]) return -1;
+    if (gadget) {
+        Device d{};
+        if (!d.parse(json)) return -1;
+        d.issued = (double)time(nullptr);
+        return d.save() ? 0 : -1;
+    }
+    cJSON *root=cJSON_ParseWithOpts(json,nullptr,1);
+    const char *value=jstr(root,"session");
+    int rc=-1;
+    if (muse_cookie_valid(value)) {
+        if (persist) rc=muse_cookie_save(value);
+        else { strcpy(once,value); rc=0; }
+    }
+    cJSON_Delete(root);
+    return rc;
 }
 
 static void load_node_id(Link *l)
@@ -269,7 +334,7 @@ static void load_node_id(Link *l)
 // web sign-in chain
 // ---------------------------------------------------------------------------
 
-extern "C" int muse_web_signin(const char *cookie_in, char *err, size_t err_cap)
+static int web_session(const char *cookie_in, char *err, size_t err_cap)
 {
     char cookie[MUSE_COOKIE_MAX];
     sanitize_cookie(cookie_in, cookie, sizeof(cookie));
@@ -318,6 +383,13 @@ extern "C" int muse_web_signin(const char *cookie_in, char *err, size_t err_cap)
         http_response_free(&resp);
     }
 
+    return 0;
+}
+
+static int web_token(char *err, size_t err_cap)
+{
+    char cookie_hdr[MUSE_COOKIE_MAX + 64];
+    snprintf(cookie_hdr, sizeof(cookie_hdr), "Cookie: hatch_sess=%s", g_link->cookie);
     // 2. POST /api/hatch/token
     {
         cJSON *body = cJSON_CreateObject();
@@ -351,7 +423,7 @@ extern "C" int muse_web_signin(const char *cookie_in, char *err, size_t err_cap)
             int st = resp.status;
             http_response_free(&resp);
             snprintf(err, err_cap, "token request refused (HTTP %d)", st);
-            return -1;
+            return -2; // Token refusal alone does not invalidate the web session.
         }
         if (resp.status < 200 || resp.status >= 300) {
             snprintf(err, err_cap, "/api/hatch/token HTTP %d", resp.status);
@@ -381,6 +453,12 @@ extern "C" int muse_web_signin(const char *cookie_in, char *err, size_t err_cap)
     cb_log("web chain ok: vm %.36s, token %u chars, notary %u chars", g_link->vm_id,
            (unsigned)strlen(g_link->token), (unsigned)strlen(g_link->notary));
     return 0;
+}
+
+extern "C" int muse_web_signin(const char *cookie, char *err, size_t err_cap)
+{
+    int rc = web_session(cookie, err, err_cap);
+    return rc ? rc : web_token(err, err_cap);
 }
 
 // ---------------------------------------------------------------------------
@@ -528,7 +606,7 @@ static int open_subscribe(Link *l, bool want_history, int hist_limit)
     HeaderView hdrs[4];
     size_t nh = 0;
     hdrs[nh++] = {StringView("x-request-id"), StringView(req_id)};
-    hdrs[nh++] = {StringView("x-app-id"), StringView(WEB_APP_ID)};
+    hdrs[nh++] = {StringView("x-app-id"), StringView(l->device.active() ? "musegadget" : WEB_APP_ID)};
     hdrs[nh++] = {StringView("Content-Type"), StringView("application/json")};
     hdrs[nh++] = {StringView("accept"), StringView("application/x-ndjson")};
     char body[128];
@@ -536,6 +614,9 @@ static int open_subscribe(Link *l, bool want_history, int hist_limit)
         snprintf(body, sizeof(body), "{\"session_id\":\"%s\"}", l->chat_id);
     else
         snprintf(body, sizeof(body), "{}");
+    l->subscribed = false;
+    l->history_dirty = false;
+    l->subscribe_start = net_now_ms();
     l->want_history_limit = want_history ? hist_limit : 0;
     l->sub_stream = open_stream(l, SK_SUB, "POST", "/chat/subscribe", hdrs, nh, body,
                                 strlen(body), true);
@@ -657,6 +738,14 @@ static void drain_ctrl(Link *l, Stream *s)
 // inbound: chat subscribe events
 // ---------------------------------------------------------------------------
 
+static void cancel_turn_state(Link *l);
+static void fail_turn(Link *l, const char *reason)
+{
+    cancel_turn_state(l);
+    if (g_cb.on_failure) g_cb.on_failure(reason);
+    set_status(l, MUSE_STATUS_READY, "online");
+}
+
 static void finish_message(Link *l, const char *final_text)
 {
     std::string full;
@@ -667,6 +756,11 @@ static void finish_message(Link *l, const char *final_text)
     } else {
         full = l->turn_text;
     }
+    if (l->turn_msg_id[0]) {
+        if (l->recent.size() >= 60) l->recent.erase(l->recent.begin());
+        l->recent.emplace_back(l->turn_msg_id);
+    }
+    l->voice_data=nullptr;
     l->turn_active = false;
     l->turn_have_msg = false;
     l->turn_voice = false;
@@ -676,6 +770,54 @@ static void finish_message(Link *l, const char *final_text)
     set_status(l, MUSE_STATUS_READY, "online");
     if (g_cb.on_reply_done)
         g_cb.on_reply_done(full.c_str());
+}
+
+static void clear_choices(Link *l)
+{
+    unsigned rev = l->choices.generation + 1;
+    l->choices = {};
+    l->choices.generation = rev;
+}
+
+static void read_choices(Link *l,const cJSON *payload,const char *id)
+{
+    if (l->answered == id) return;
+    const cJSON *widgets=cJSON_GetObjectItemCaseSensitive(payload,"widgets");
+    if (!widgets) return;
+    clear_choices(l);
+    const cJSON *item;
+    cJSON_ArrayForEach(item,widgets) {
+        const char *kind=jstr(item,"kind"), *wid=jstr(item,"widget_id");
+        if (!wid) wid=jstr(item,"id");
+        if (!kind || strcmp(kind,"option") || !wid || !*wid || strlen(wid)>=96) continue;
+        const cJSON *data=cJSON_GetObjectItemCaseSensitive(item,"data");
+        const cJSON *state=cJSON_GetObjectItemCaseSensitive(item,"state");
+        if (!cJSON_IsObject(data) || (state && !cJSON_IsObject(state))) continue;
+        const cJSON *actions=cJSON_GetObjectItemCaseSensitive(data,"option_actions");
+        if (actions && (!cJSON_IsArray(actions) || cJSON_GetArraySize(actions))) continue;
+        if (jstr(state,"selectedText") || jstr(cJSON_GetObjectItemCaseSensitive(state,"data"),"selectedText")) continue;
+        const cJSON *options=cJSON_GetObjectItemCaseSensitive(data,"options");
+        int n=cJSON_GetArraySize(options);
+        if (!cJSON_IsArray(options) || n<1 || n>4) continue;
+        muse_choices_t q{};
+        q.generation=l->choices.generation;
+        strcpy(q.message,id);
+        strcpy(q.widget,wid);
+        for (int i=0;i<n;i++) {
+            const char *label=cJSON_GetStringValue(cJSON_GetArrayItem(options,i));
+            if (!label || !*label || strlen(label)>=96 || strpbrk(label,"\r\n")) return;
+            for(int j=0;j<i;j++) if (!strcmp(q.label[j],label)) return;
+            strcpy(q.label[i],label);
+        }
+        q.count=n;
+        l->choice_time=net_now_ms();
+        l->choices=q;
+    }
+}
+
+extern "C" const muse_choices_t *muse_choices(void)
+{
+    return muse_can_send() && g_link->choices.count ? &g_link->choices : nullptr;
 }
 
 static void handle_event_line(Link *l, const char *line, size_t len)
@@ -732,7 +874,7 @@ static void handle_event_line(Link *l, const char *line, size_t len)
                     heard.pop_back();
                 if (!heard.empty() && heard != "[Voice note]") {
                     l->turn_heard = true;
-                    cb_log("heard: %.160s", heard.c_str());
+                    cb_log("transcript received");
                     if (g_cb.on_heard)
                         g_cb.on_heard(heard.c_str());
                 }
@@ -742,6 +884,7 @@ static void handle_event_line(Link *l, const char *line, size_t len)
         return;
     }
 
+    if (!strcmp(event,"widget.state_updated")) clear_choices(l);
     bool start = strcmp(event, "delta.message_start") == 0;
     bool append = strcmp(event, "delta.text_append") == 0;
     bool done = strcmp(event, "delta.message_done") == 0;
@@ -761,6 +904,41 @@ static void handle_event_line(Link *l, const char *line, size_t len)
         return;
     }
 
+    if (strlen(id) >= sizeof(l->turn_msg_id)) { cJSON_Delete(root); return; }
+    if ((fullmsg || done) && !cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(payload,"display_text_ready"))) {
+        const char *display=jstr(payload,"display_text");
+        if (display && !*display) clear_choices(l);
+        else if (!l->turn_have_msg || !strcmp(id,l->turn_msg_id)) read_choices(l,payload,id);
+    }
+    auto seen = std::find(l->recent.begin(), l->recent.end(), id);
+    if (seen != l->recent.end()) {
+        if (fullmsg && !cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(payload, "display_text_ready"))) {
+            const char *text = jstr(payload, "display_text");
+            if (!text) text = jstr(payload, "content");
+            if (text && *text && g_cb.on_revision)
+                g_cb.on_revision(text, (int)(l->recent.end() - seen - 1));
+        }
+        cJSON_Delete(root);
+        return;
+    }
+    l->history_dirty = true;
+    if (l->turn_have_msg && strcmp(l->turn_msg_id, id) != 0 && !start) {
+        // Never append a different message's text to the active bubble.
+        if (fullmsg || done) {
+            const char *other = jstr(payload, "display_text");
+            if (!other) other = jstr(payload, "content");
+            if (other && *other && !cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(payload,"display_text_ready"))) {
+                if (l->recent.size() >= 60) l->recent.erase(l->recent.begin());
+                l->recent.emplace_back(id);
+                if (g_cb.on_revision) g_cb.on_revision(other, -1);
+            }
+        }
+        cJSON_Delete(root);
+        return;
+    }
+    if (!l->turn_have_msg && (done || fullmsg))
+        snprintf(l->turn_msg_id,sizeof(l->turn_msg_id),"%s",id);
+
     if (start) {
         if (l->turn_have_msg && strcmp(l->turn_msg_id, id) != 0 && !l->turn_text.empty()) {
             // A new message started before the previous one reported done.
@@ -779,6 +957,11 @@ static void handle_event_line(Link *l, const char *line, size_t len)
                 snprintf(l->turn_msg_id, sizeof(l->turn_msg_id), "%s", id);
                 l->turn_have_msg = true;
                 l->turn_text.clear();
+            }
+            if (l->turn_text.size() + strlen(text) > 65536) {
+                fail_turn(l,"Reply too long. Check Muse for the rest.");
+                cJSON_Delete(root);
+                return;
             }
             l->turn_text += text;
             if (g_cb.on_reply_delta)
@@ -821,7 +1004,7 @@ static void handle_chat_ack(Link *l, const char *line, size_t len)
         }
         if (!l->sub_stream) {
             cb_log("side chat created (%.36s), subscribing", sid);
-            open_subscribe(l, false, 0);
+            if (open_subscribe(l, false, 0)) l->failed = true;
         }
     }
     cJSON_Delete(root);
@@ -861,9 +1044,11 @@ static void stream_feed(Link *l, Stream *s, const uint8_t *data, size_t len)
 {
     if (!s || len == 0)
         return;
-    if (s->kind == SK_AVATAR_IMG && s->buf.size() + len > 512 * 1024) {
+    if (s->overflow) return;
+    if (s->buf.size() + len > 512 * 1024) {
+        s->status = 0;
         if (!s->overflow)
-            cb_log("avatar: image exceeds 512 KiB, dropped");
+            cb_log("stream size limit exceeded");
         s->overflow = true;
         s->buf.clear();
         return;
@@ -935,8 +1120,6 @@ static void parse_chat_list(Link *l, const std::vector<uint8_t> &buf)
     std::vector<muse_chat_info_t> chats;
     const cJSON *it = NULL;
     cJSON_ArrayForEach(it, arr) {
-        if ((int)chats.size() >= MUSE_MAX_CHATS)
-            break;
         const cJSON *arch = cJSON_GetObjectItemCaseSensitive(it, "archived");
         if (arch && cJSON_IsTrue(arch))
             continue;
@@ -970,6 +1153,7 @@ static void parse_chat_list(Link *l, const std::vector<uint8_t> &buf)
             return a.pinned > b.pinned;
         return a.updated_at_ms > b.updated_at_ms;
     });
+    if (chats.size() > MUSE_MAX_CHATS) chats.resize(MUSE_MAX_CHATS);
     cb_log("chat list: %d chats", (int)chats.size());
     if (g_cb.on_chats)
         g_cb.on_chats(chats.empty() ? NULL : chats.data(), (int)chats.size(), 1);
@@ -1079,7 +1263,7 @@ static void avatar_request_image(Link *l, const cJSON *avatar, const cJSON *imag
             if (!cJSON_IsNumber(sz))
                 continue;
             int v = sz->valueint;
-            if (v < 16 || v > 2048)
+            if (v < 16 || v > 512)
                 continue;
             if ((unsigned)v > largest)
                 largest = (unsigned)v;
@@ -1130,7 +1314,13 @@ static void finish_stream(Link *l, Stream *s)
 {
     if (!s)
         return;
-    if (s->kind == SK_LIST) {
+    if (s->kind == SK_SUB || s->kind == SK_CTRL) {
+        if (s->id == l->sub_stream || s->id == l->ctrl_stream) {
+            l->failed = true;
+            l->subscribed = false;
+            set_status(l, MUSE_STATUS_ERROR, "subscription lost");
+        }
+    } else if (s->kind == SK_LIST) {
         if (l->list_stream == s->id)
             l->list_stream = 0;
         if (s->status >= 200 && s->status < 300) {
@@ -1141,20 +1331,18 @@ static void finish_stream(Link *l, Stream *s)
     } else if (s->kind == SK_HIST) {
         if (l->hist_stream == s->id)
             l->hist_stream = 0;
-        if (s->status >= 200 && s->status < 300) {
+        if (!l->history_dirty && s->status >= 200 && s->status < 300)
             parse_history(l, s->buf);
-        } else {
-            if (s->status)
-                cb_log("chat/history -> HTTP %d", s->status);
-            if (g_cb.on_history_begin)
-                g_cb.on_history_begin();
-            if (g_cb.on_history_end)
-                g_cb.on_history_end(0);
-        }
+        else if (g_cb.on_history_end) g_cb.on_history_end(-1);
+        if (!l->turn_active && l->subscribed) set_status(l, MUSE_STATUS_READY,"online");
     } else if (s->kind == SK_CHAT) {
         // The ack may arrive without a trailing newline; hand over what's left.
-        if (!s->buf.empty())
+        if (s->id == l->post && s->status >= 200 && s->status < 300 && !s->buf.empty())
             handle_chat_ack(l, (const char *)s->buf.data(), s->buf.size());
+        if (l->post == s->id) {
+            l->post = 0;
+            if (l->chat_pending_new && l->turn_active) l->failed=true;
+        }
         s->buf.clear();
     } else if (s->kind == SK_AVATAR_ID) {
         if (l->avatar_id_stream == s->id)
@@ -1170,12 +1358,11 @@ static void finish_stream(Link *l, Stream *s)
         bool jpeg = s->status >= 200 && s->status < 300 && !s->overflow &&
                     s->buf.size() > 4 && s->buf[0] == 0xFF && s->buf[1] == 0xD8;
         if (jpeg) {
-            l->avatar_updated_ms = l->avatar_pending_ms;
-            l->avatar_have = true;
+            // The UI commits the revision only after decode and texture upload.
             cb_log("avatar: image %u bytes (revision %lld)", (unsigned)s->buf.size(),
                    (long long)l->avatar_updated_ms);
             if (g_cb.on_avatar)
-                g_cb.on_avatar(s->buf.data(), s->buf.size(), l->avatar_updated_ms);
+                g_cb.on_avatar(s->buf.data(), s->buf.size(), l->avatar_pending_ms);
         } else {
             cb_log("avatar: image -> HTTP %d, %u bytes (not a JPEG)",
                    s->status, (unsigned)s->buf.size());
@@ -1193,27 +1380,22 @@ static void handle_frame(Link *l, const DecodedServiceFrame &frame)
             s->status = status;
             if (s->kind == SK_CHAT) {
                 cb_log("chat/stream -> HTTP %d", status);
-                if (status >= 400 && l->turn_active) {
-                    bool was_voice = l->turn_voice;
-                    l->turn_active = false;
-                    l->turn_voice = false;
-                    l->turn_heard = false;
-                    set_status(l, MUSE_STATUS_READY, "online");
-                    cb_log("chat request failed (HTTP %d)", status);
-                    if (was_voice && g_cb.on_reply_done) {
-                        char msg[96];
-                        snprintf(msg, sizeof(msg), "Couldn't send that voice note (HTTP %d).", status);
-                        g_cb.on_reply_done(msg);
-                    }
+                if (s->id != l->post) return;
+                if (status < 200 || status >= 300) {
+                    free_stream(l,frame.stream_id);
+                    l->post = 0;
+                    if (l->turn_active) fail_turn(l,"Message refused. Check chat before retry.");
+                    return;
                 }
             } else if (s->kind == SK_SUB) {
                 cb_log("chat/subscribe -> HTTP %d", status);
                 if (status >= 200 && status < 300) {
+                    l->subscribed = true;
                     if (l->want_history_limit > 0) {
                         int lim = l->want_history_limit;
                         l->want_history_limit = 0;
-                        muse_fetch_history(lim);
-                    }
+                        if (muse_fetch_history(lim)) l->failed = true;
+                    } else if (!l->turn_active) set_status(l,MUSE_STATUS_READY,"online");
                 } else if (status == 404 && l->chat_is_side && !l->chat_pending_new) {
                     // The side chat is gone: fall back to the main chat.
                     cb_log("side chat not found - back to the main chat");
@@ -1222,9 +1404,13 @@ static void handle_frame(Link *l, const DecodedServiceFrame &frame)
                     l->chat_is_side = false;
                     l->want_history_limit = 0;
                     notify_chat_changed(l);
-                    open_subscribe(l, true, MUSE_HISTORY_LIMIT);
+                    free_stream(l,frame.stream_id);
+                    l->sub_stream = 0;
+                    if (open_subscribe(l, true, MUSE_HISTORY_LIMIT)) l->failed = true;
+                    return;
                 } else {
-                    l->want_history_limit = 0;
+                    l->failed = true;
+                    set_status(l,MUSE_STATUS_ERROR,"subscription refused");
                 }
             } else if (s->kind == SK_CTRL) {
                 cb_log("link-control -> HTTP %d", status);
@@ -1252,16 +1438,10 @@ static void handle_frame(Link *l, const DecodedServiceFrame &frame)
     case ServiceFrameKind::Reset: {
         cb_log("stream %lld reset (code %d) %.*s", (long long)frame.stream_id,
                (int)frame.reset.code, (int)frame.reset.reason.size(), frame.reset.reason.data());
-        if (s && s->kind == SK_CHAT && l->turn_active) {
-            bool voice_fail = l->turn_voice && l->turn_text.empty();
-            l->turn_active = false;
-            l->turn_voice = false;
-            l->turn_heard = false;
-            set_status(l, MUSE_STATUS_READY, "online");
-            if (g_cb.on_reply_done)
-                g_cb.on_reply_done(voice_fail ? "Couldn't send that voice note - try again."
-                                              : l->turn_text.c_str());
-            l->turn_text.clear();
+        if (s) s->status = 0;
+        if (s && s->kind == SK_CHAT && l->post == s->id) {
+            l->post = 0;
+            if (l->turn_active) fail_turn(l,"Delivery unknown. Check chat before retry.");
         }
         if (s)
             finish_stream(l, s);
@@ -1322,6 +1502,9 @@ extern "C" void muse_disconnect(void)
     Link *l = g_link;
     if (!l)
         return;
+    l->phase = Link::Phase::Session;
+    l->device = {};
+    l->rotated=false;
     if (l->session) {
         delete l->session;
         l->session = nullptr;
@@ -1343,6 +1526,17 @@ extern "C" void muse_disconnect(void)
         l->streams[i].id = 0;
         l->streams[i].buf.clear();
     }
+    l->voice_data = nullptr;
+    l->post = 0;
+    clear_choices(l);
+    l->recent.clear();
+    l->failed = l->subscribed = false;
+    l->avatar_id_stream = l->avatar_img_stream = 0;
+    memset(l->cookie,0,sizeof(l->cookie));
+    memset(l->token,0,sizeof(l->token));
+    memset(l->notary,0,sizeof(l->notary));
+    memset(l->endpoint,0,sizeof(l->endpoint));
+    memset(l->vm_id,0,sizeof(l->vm_id));
     l->connected = false;
     l->registered = false;
     l->turn_active = false;
@@ -1358,6 +1552,31 @@ extern "C" void muse_disconnect(void)
     l->chat_pending_new = false;
 }
 
+extern "C" void muse_forget_memory(void)
+{
+    memset(once,0,sizeof(once));
+    muse_disconnect();
+    delete g_link;
+    g_link = nullptr;
+}
+
+extern "C" int muse_forget(void)
+{
+    muse_forget_memory();
+    bool ok = remove(COOKIE_PATH) == 0 || errno == ENOENT;
+    if (remove(ONCE_PATH) && errno != ENOENT) ok = false;
+    if (Device::forget()) ok=false;
+    return ok ? 0 : -1;
+}
+
+extern "C" int muse_busy(void) { return g_link && g_link->turn_active; }
+extern "C" int muse_can_send(void)
+{
+    Link *l = g_link;
+    return l && l->connected && !l->failed && !l->turn_active && !l->hist_stream &&
+           (l->subscribed || l->chat_pending_new);
+}
+
 static char *build_register_json(Link *l, const char *req_id)
 {
     cJSON *root = cJSON_CreateObject();
@@ -1369,7 +1588,11 @@ static char *build_register_json(Link *l, const char *req_id)
     cJSON_AddStringToObject(p, "display_name", l->display_name);
     cJSON_AddStringToObject(p, "platform", "nintendo-3ds");
     cJSON_AddStringToObject(p, "version", "0.1.0");
-    cJSON_AddStringToObject(p, "device_family", "link");
+    cJSON_AddStringToObject(p, "device_family", l->device.active() ? "gadget" : "link");
+    if (l->device.active()) {
+        cJSON *metadata = cJSON_AddObjectToObject(p,"metadata");
+        cJSON_AddStringToObject(metadata,"model_name","Nintendo 3DS");
+    }
     cJSON_AddStringToObject(p, "model_id", "muse-3ds");
     cJSON_AddBoolToObject(p, "is_wakeup_supported", false);
     cJSON *cmds = cJSON_CreateObject();
@@ -1388,6 +1611,11 @@ static char *build_register_json(Link *l, const char *req_id)
 
 static int build_upgrade_path(Link *l, char *out, size_t cap)
 {
+    if (l->device.active()) {
+        // Device VM ids contain only unreserved characters. No secrets in URL.
+        int n=snprintf(out,cap,NOISE_PATH "?vm_id=%s",l->vm_id);
+        return n>0 && (size_t)n<cap ? 0 : -1;
+    }
     char e_vm[512], e_tok[4096], e_not[2560], req_id[48];
     if (http_url_encode(l->vm_id, e_vm, sizeof(e_vm)) < 0 ||
         http_url_encode(l->token, e_tok, sizeof(e_tok)) < 0 ||
@@ -1400,6 +1628,234 @@ static int build_upgrade_path(Link *l, char *out, size_t cap)
     return (n > 0 && (size_t)n < cap) ? 0 : -1;
 }
 
+static int advance_connect(Link *l, char *err, size_t err_cap)
+{
+    using Phase = Link::Phase;
+    switch (l->phase) {
+    case Phase::Session: {
+        int stored=l->device.load();
+        if (stored<0) {
+            snprintf(err,err_cap,"Cannot read device pairing. Y forgets it.");
+            return -1;
+        }
+        if (stored) {
+            strcpy(l->node_id,l->device.node);
+            set_status(l,MUSE_STATUS_SIGNING_IN,"Checking device access...");
+            l->phase=l->device.due() ? Phase::Refresh : Phase::Fetch;
+            return MUSE_CONNECT_PENDING;
+        }
+        load_node_id(l);
+
+        char cookie[MUSE_COOKIE_MAX];
+        if (!muse_cookie_load(cookie, sizeof(cookie))) {
+            snprintf(err, err_cap, "not signed in");
+            return -1;
+        }
+        set_status(l, MUSE_STATUS_SIGNING_IN, "Signing in to muse.ai...");
+        int rc = web_session(cookie, err, err_cap);
+        if (rc != 0)
+            return rc == -1 ? MUSE_AUTH_REJECTED : -1;
+        l->phase = Phase::Token;
+        return MUSE_CONNECT_PENDING;
+    }
+    case Phase::Refresh: {
+        int rc=l->device.rotate();
+        if (rc==401) return MUSE_AUTH_REJECTED;
+        if (rc) {
+            snprintf(err,err_cap,"Cannot refresh device. Check Wi-Fi and SD.");
+            return -1;
+        }
+        l->rotated=true;
+        l->phase=Phase::Fetch;
+        return MUSE_CONNECT_PENDING;
+    }
+    case Phase::Fetch: {
+        int rc=l->device.fetch(l->vm_id,sizeof l->vm_id,l->token,sizeof l->token);
+        if (rc==401 && !l->rotated) {
+            l->phase=Phase::Refresh;
+            return MUSE_CONNECT_PENDING;
+        }
+        if (rc) {
+            snprintf(err,err_cap,"Cannot reach paired Muse.");
+            return -1;
+        }
+        l->phase=Phase::Dial;
+        return MUSE_CONNECT_PENDING;
+    }
+    case Phase::Token: {
+        if (web_token(err, err_cap)) return -1;
+        l->phase = Phase::Dial;
+        return MUSE_CONNECT_PENDING;
+    }
+    case Phase::Dial: {
+        set_status(l, MUSE_STATUS_CONNECTING, "Reaching the Muse gateway...");
+        l->wsOut.assign(WS_OUT_CAP, 0);
+        l->svcScratch.assign(SCRATCH_CAP, 0);
+        l->envScratch.assign(SCRATCH_CAP, 0);
+        l->tfScratch.assign(SCRATCH_CAP, 0);
+        l->srScratch.assign(SCRATCH_CAP, 0);
+        l->wsRx.assign(160 * 1024, 0);
+        l->hdrStorage.assign(16, HeaderView{});
+
+        l->fd = net_tcp_connect(GATEWAY_HOST, GATEWAY_PORT, 15000);
+        if (l->fd < 0) {
+            snprintf(err, err_cap, "cannot reach %s", GATEWAY_HOST);
+            return -1;
+        }
+        l->phase = Phase::TLS;
+        return MUSE_CONNECT_PENDING;
+    }
+    case Phase::TLS: {
+        if (tls_connect(&l->tls, l->fd, GATEWAY_HOST) != 0) {
+            snprintf(err, err_cap, "TLS: %s", tls_last_error());
+            net_close(l->fd);
+            l->fd = -1;
+            return -1;
+        }
+        l->tls_up = true;
+        l->phase = Phase::Upgrade;
+        return MUSE_CONNECT_PENDING;
+    }
+    case Phase::Upgrade: {
+        char *path = (char *)malloc(8192);
+        if (!path) {
+            snprintf(err, err_cap, "out of memory");
+            return -1;
+        }
+        if (build_upgrade_path(l, path, 8192) != 0) {
+            free(path);
+            snprintf(err, err_cap, "upgrade path too long");
+            return -1;
+        }
+        std::string bearer;
+        if (l->device.active())
+            bearer=std::string("Authorization: Bearer ")+l->token+"\r\n";
+        int wrc = ws_connect(&l->ws, &l->tls, GATEWAY_HOST, path,
+                             bearer.empty() ? nullptr : bearer.c_str(), 15000);
+        free(path);
+        if (wrc != 0) {
+            if (wrc > 0)
+                snprintf(err, err_cap, "gateway refused the upgrade (HTTP %d)", wrc);
+            else
+                snprintf(err, err_cap, "websocket upgrade failed");
+            return -1;
+        }
+        l->ws_up = true;
+        l->phase = Phase::Hello;
+        return MUSE_CONNECT_PENDING;
+    }
+    case Phase::Hello: {
+        // Noise XX handshake.
+        set_status(l, MUSE_STATUS_CONNECTING, "Noise handshake...");
+        l->session = new ClientSession(l->crypto);
+        {
+            StatusWithSize m1 = l->session->WriteHandshakeMessage1(ByteSpan(l->wsOut.data(), l->wsOut.size()));
+            if (!m1.ok() || ws_send_binary(&l->ws, l->wsOut.data(), m1.size()) != 0) {
+                snprintf(err, err_cap, "handshake msg1 failed");
+                return -1;
+            }
+        }
+        l->phase_start = net_now_ms();
+        l->phase = Phase::Handshake;
+        return MUSE_CONNECT_PENDING;
+    }
+    case Phase::Handshake: {
+        // Wait for the gateway in short slices.
+        {
+            int n = ws_recv(&l->ws, l->wsRx.data(), l->wsRx.size(), 3);
+            if (n == 0 && net_now_ms() - l->phase_start < 15000)
+                return MUSE_CONNECT_PENDING;
+            if (n <= 0) {
+                snprintf(err, err_cap, "no handshake reply from gateway");
+                return -1;
+            }
+            uint8_t peer_extra[256];
+            size_t peer_extra_written = 0;
+            Status s2 = l->session->ReadHandshakeMessage2(
+                ConstByteSpan(l->wsRx.data(), (size_t)n), ByteSpan(peer_extra, sizeof(peer_extra)),
+                peer_extra_written);
+            if (!s2.ok()) {
+                snprintf(err, err_cap, "handshake msg2 rejected: %s", s2.str());
+                return -1;
+            }
+            ConstByteSpan empty_auth(static_cast<const uint8_t *>(nullptr), 0);
+            StatusWithSize m3 = l->session->WriteHandshakeMessage3(
+                empty_auth, ByteSpan(l->wsOut.data(), l->wsOut.size()));
+            if (!m3.ok() || ws_send_binary(&l->ws, l->wsOut.data(), m3.size()) != 0) {
+                snprintf(err, err_cap, "handshake msg3 failed");
+                return -1;
+            }
+            if (!l->session->isEstablished()) {
+                snprintf(err, err_cap, "noise session not established");
+                return -1;
+            }
+        }
+        cb_log("noise session established");
+        l->phase = Phase::Register;
+        return MUSE_CONNECT_PENDING;
+    }
+    case Phase::Register: {
+        // Open POST /link-control and register.
+        set_status(l, MUSE_STATUS_CONNECTING, "Registering gadget...");
+        l->next_stream_id = 1;
+        l->ctrl_stream = open_stream(l, SK_CTRL, "POST", "/link-control", NULL, 0, NULL, 0, false);
+        if (!l->ctrl_stream) {
+            snprintf(err, err_cap, "cannot open /link-control");
+            return -1;
+        }
+        make_uuid(l->register_id, sizeof(l->register_id));
+        char *reg = build_register_json(l, l->register_id);
+        if (!reg || !ctrl_send_json(l, reg)) {
+            if (reg)
+                cJSON_free(reg);
+            snprintf(err, err_cap, "cannot send link.register");
+            return -1;
+        }
+        cJSON_free(reg);
+
+        l->connected = true;
+        l->last_rx = l->last_ping_ms = net_now_ms();
+        l->phase_start = net_now_ms();
+        l->phase = Phase::Wait;
+        return MUSE_CONNECT_PENDING;
+    }
+    case Phase::Wait: {
+        // Registration must not monopolize input and rendering.
+        if (net_now_ms() - l->phase_start >= 15000) {
+            snprintf(err, err_cap, "link.register timed out");
+            return -1;
+        }
+        if (muse_poll(3) < 0) {
+            snprintf(err, err_cap, "connection lost during registration");
+            return -1;
+        }
+        if (!l->registered && l->connected)
+            return MUSE_CONNECT_PENDING;
+        if (!l->registered) {
+            snprintf(err, err_cap, "registration failed");
+            return -1;
+        }
+
+        // A fresh connection starts on the main chat and follows it; the history
+        // replay is fetched once the subscription is accepted.
+        l->chat_id[0] = '\0';
+        snprintf(l->chat_title, sizeof(l->chat_title), "Main chat");
+        l->chat_is_side = false;
+        l->chat_pending_new = false;
+        notify_chat_changed(l);
+        if (open_subscribe(l, true, MUSE_HISTORY_LIMIT) != 0) {
+            snprintf(err, err_cap, "cannot open /chat/subscribe");
+            return -1;
+        }
+
+        set_status(l, MUSE_STATUS_CONNECTING, "Loading chat...");
+        cb_log("connected to VM %.36s", l->vm_id);
+        return 0;
+    }
+    }
+    return -1;
+}
+
 extern "C" int muse_connect(char *err, size_t err_cap)
 {
     if (err && err_cap)
@@ -1407,174 +1863,18 @@ extern "C" int muse_connect(char *err, size_t err_cap)
     if (!g_link)
         g_link = new Link();
     Link *l = g_link;
-    if (l->connected)
-        return 0;
-
-    load_node_id(l);
-
-    // Ensure we have the web-chain credentials.
-    if (!l->token[0] || !l->notary[0] || !l->vm_id[0]) {
-        char cookie[MUSE_COOKIE_MAX];
-        if (!muse_cookie_load(cookie, sizeof(cookie))) {
-            snprintf(err, err_cap, "not signed in");
-            return -1;
-        }
-        set_status(l, MUSE_STATUS_SIGNING_IN, "Signing in to muse.ai...");
-        int rc = muse_web_signin(cookie, err, err_cap);
-        if (rc != 0)
-            return -1;
-    }
-
-    set_status(l, MUSE_STATUS_CONNECTING, "Reaching the Muse gateway...");
-    l->wsOut.assign(WS_OUT_CAP, 0);
-    l->svcScratch.assign(SCRATCH_CAP, 0);
-    l->envScratch.assign(SCRATCH_CAP, 0);
-    l->tfScratch.assign(SCRATCH_CAP, 0);
-    l->srScratch.assign(SCRATCH_CAP, 0);
-    l->wsRx.assign(160 * 1024, 0);
-    l->hdrStorage.assign(16, HeaderView{});
-
-    l->fd = net_tcp_connect(GATEWAY_HOST, GATEWAY_PORT, 15000);
-    if (l->fd < 0) {
-        snprintf(err, err_cap, "cannot reach %s", GATEWAY_HOST);
-        return -1;
-    }
-    if (tls_connect(&l->tls, l->fd, GATEWAY_HOST) != 0) {
-        snprintf(err, err_cap, "TLS: %s", tls_last_error());
-        net_close(l->fd);
-        l->fd = -1;
-        return -1;
-    }
-    l->tls_up = true;
-
-    char *path = (char *)malloc(8192);
-    if (!path) {
-        snprintf(err, err_cap, "out of memory");
-        muse_disconnect();
-        return -1;
-    }
-    if (build_upgrade_path(l, path, 8192) != 0) {
-        free(path);
-        snprintf(err, err_cap, "upgrade path too long");
-        muse_disconnect();
-        return -1;
-    }
-    int wrc = ws_connect(&l->ws, &l->tls, GATEWAY_HOST, path, NULL, 15000);
-    free(path);
-    if (wrc != 0) {
-        if (wrc > 0)
-            snprintf(err, err_cap, "gateway refused the upgrade (HTTP %d)", wrc);
-        else
-            snprintf(err, err_cap, "websocket upgrade failed");
-        muse_disconnect();
-        return -1;
-    }
-    l->ws_up = true;
-
-    // Noise XX handshake.
-    set_status(l, MUSE_STATUS_CONNECTING, "Noise handshake...");
-    l->session = new ClientSession(l->crypto);
-    {
-        StatusWithSize m1 = l->session->WriteHandshakeMessage1(ByteSpan(l->wsOut.data(), l->wsOut.size()));
-        if (!m1.ok() || ws_send_binary(&l->ws, l->wsOut.data(), m1.size()) != 0) {
-            snprintf(err, err_cap, "handshake msg1 failed");
-            muse_disconnect();
-            return -1;
-        }
-        int n = ws_recv(&l->ws, l->wsRx.data(), l->wsRx.size(), 15000);
-        if (n <= 0) {
-            snprintf(err, err_cap, "no handshake reply from gateway");
-            muse_disconnect();
-            return -1;
-        }
-        uint8_t peer_extra[256];
-        size_t peer_extra_written = 0;
-        Status s2 = l->session->ReadHandshakeMessage2(
-            ConstByteSpan(l->wsRx.data(), (size_t)n), ByteSpan(peer_extra, sizeof(peer_extra)),
-            peer_extra_written);
-        if (!s2.ok()) {
-            snprintf(err, err_cap, "handshake msg2 rejected: %s", s2.str());
-            muse_disconnect();
-            return -1;
-        }
-        ConstByteSpan empty_auth(static_cast<const uint8_t *>(nullptr), 0);
-        StatusWithSize m3 = l->session->WriteHandshakeMessage3(
-            empty_auth, ByteSpan(l->wsOut.data(), l->wsOut.size()));
-        if (!m3.ok() || ws_send_binary(&l->ws, l->wsOut.data(), m3.size()) != 0) {
-            snprintf(err, err_cap, "handshake msg3 failed");
-            muse_disconnect();
-            return -1;
-        }
-        if (!l->session->isEstablished()) {
-            snprintf(err, err_cap, "noise session not established");
-            muse_disconnect();
-            return -1;
-        }
-    }
-    cb_log("noise session established");
-
-    // Open POST /link-control and register.
-    set_status(l, MUSE_STATUS_CONNECTING, "Registering gadget...");
-    l->next_stream_id = 1;
-    l->ctrl_stream = open_stream(l, SK_CTRL, "POST", "/link-control", NULL, 0, NULL, 0, false);
-    if (!l->ctrl_stream) {
-        snprintf(err, err_cap, "cannot open /link-control");
-        muse_disconnect();
-        return -1;
-    }
-    make_uuid(l->register_id, sizeof(l->register_id));
-    char *reg = build_register_json(l, l->register_id);
-    if (!reg || !ctrl_send_json(l, reg)) {
-        if (reg)
-            cJSON_free(reg);
-        snprintf(err, err_cap, "cannot send link.register");
-        muse_disconnect();
-        return -1;
-    }
-    cJSON_free(reg);
-
-    l->connected = true;
-    l->last_ping_ms = net_now_ms();
-    uint32_t deadline = net_now_ms() + 15000;
-    while (!l->registered && l->connected) {
-        if ((int32_t)(deadline - net_now_ms()) <= 0) {
-            snprintf(err, err_cap, "link.register timed out");
-            muse_disconnect();
-            return -1;
-        }
-        if (muse_poll(150) < 0) {
-            snprintf(err, err_cap, "connection lost during registration");
-            return -1;
-        }
-    }
-    if (!l->registered) {
-        snprintf(err, err_cap, "registration failed");
-        muse_disconnect();
-        return -1;
-    }
-
-    // A fresh connection starts on the main chat and follows it; the history
-    // replay is fetched once the subscription is accepted.
-    l->chat_id[0] = '\0';
-    snprintf(l->chat_title, sizeof(l->chat_title), "Main chat");
-    l->chat_is_side = false;
-    l->chat_pending_new = false;
-    notify_chat_changed(l);
-    if (open_subscribe(l, true, MUSE_HISTORY_LIMIT) != 0) {
-        snprintf(err, err_cap, "cannot open /chat/subscribe");
-        muse_disconnect();
-        return -1;
-    }
-
-    set_status(l, MUSE_STATUS_READY, "online");
-    cb_log("connected to VM %.36s", l->vm_id);
-    return 0;
+    if (l->connected && l->phase == Link::Phase::Session) return 0;
+    int rc = advance_connect(l, err, err_cap);
+    if (rc < 0) muse_disconnect();
+    if (!rc) l->phase = Link::Phase::Session;
+    return rc;
 }
 
 // ---------------------------------------------------------------------------
 // poll + chat
 // ---------------------------------------------------------------------------
 
+static bool pump_upload(Link *l);
 extern "C" int muse_poll(int timeout_ms)
 {
     Link *l = g_link;
@@ -1583,11 +1883,25 @@ extern "C" int muse_poll(int timeout_ms)
 
     uint32_t now = net_now_ms();
     if ((int32_t)(now - l->last_ping_ms) >= 15000) {
-        ws_send_ping(&l->ws);
+        if (ws_send_ping(&l->ws) != 0) l->failed = true;
         l->last_ping_ms = now;
     }
 
+    if (l->choices.count && now-l->choice_time>120000) clear_choices(l);
+    if (l->voice_data && (now-l->turn_start>=60000 || !pump_upload(l))) l->failed = true;
+    if (l->failed || (l->sub_stream && !l->subscribed && now-l->subscribe_start >= 15000) ||
+        (l->hist_stream && now-l->history_start >= 15000) || now-l->last_rx >= 60000) {
+        set_status(l,MUSE_STATUS_ERROR,"Reconnecting...");
+        muse_disconnect();
+        return -1;
+    }
+    if (l->turn_active && !l->voice_data && (int32_t)(now-l->turn_start) >= 60000) {
+        fail_turn(l,"Delivery unknown. Check chat before retry.");
+        l->failed = true; // retire the subscription before a new turn
+        return 0;
+    }
     int n = ws_recv(&l->ws, l->wsRx.data(), l->wsRx.size(), timeout_ms);
+    if (l->ws.last_data_ms) l->last_rx = l->ws.last_data_ms;
     if (n == 0)
         return 0;
     if (n < 0) {
@@ -1603,6 +1917,7 @@ extern "C" int muse_poll(int timeout_ms)
         return -1;
     }
 
+    l->last_rx = net_now_ms();
     for (int attempt = 0; attempt < 3; attempt++) {
         ClientSessionInboundResult res = l->session->ProcessInboundWebSocketPayload(
             ConstByteSpan(l->wsRx.data(), (size_t)n),
@@ -1617,6 +1932,10 @@ extern "C" int muse_poll(int timeout_ms)
             if (res.required_headers > l->hdrStorage.size()) {
                 l->hdrStorage.resize(res.required_headers);
                 continue;
+            }
+            if (!res.status.ok()) {
+                l->failed = true;
+                break;
             }
             return 0; // more transport frames needed
         }
@@ -1637,9 +1956,11 @@ static int start_chat_turn(Link *l, const char *json, size_t len, bool voice)
     HeaderView hdrs[4];
     size_t nh = 0;
     hdrs[nh++] = {StringView("x-request-id"), StringView(req_id)};
-    hdrs[nh++] = {StringView("x-app-id"), StringView(WEB_APP_ID)};
+    hdrs[nh++] = {StringView("x-app-id"), StringView(l->device.active() ? "musegadget" : WEB_APP_ID)};
     hdrs[nh++] = {StringView("Content-Type"), StringView("application/json")};
 
+    if (l->post) { free_stream(l,l->post); l->post = 0; }
+    clear_choices(l);
     l->turn_active = true;
     l->turn_have_msg = false;
     l->turn_voice = voice;
@@ -1647,11 +1968,13 @@ static int start_chat_turn(Link *l, const char *json, size_t len, bool voice)
     l->turn_msg_id[0] = 0;
     l->turn_text.clear();
 
-    bool whole = len <= 60000;
+    bool whole = !voice && len <= 60000;
     int64_t id = open_stream(l, SK_CHAT, "POST", "/chat/stream", hdrs, nh, whole ? json : NULL,
                              whole ? len : 0, whole);
+    l->post = id;
+    l->turn_start = net_now_ms();
     bool ok = id != 0;
-    if (ok && !whole) {
+    if (ok && !whole && !voice) {
         size_t off = 0;
         while (off < len) {
             size_t chunk = len - off > 16384 ? 16384 : len - off;
@@ -1666,6 +1989,9 @@ static int start_chat_turn(Link *l, const char *json, size_t len, bool voice)
         l->turn_active = false;
         l->turn_voice = false;
         l->turn_heard = false;
+        if (id) free_stream(l,id);
+        l->post = 0;
+        l->failed = true;
         cb_log("chat/stream send failed");
         return -1;
     }
@@ -1673,12 +1999,39 @@ static int start_chat_turn(Link *l, const char *json, size_t len, bool voice)
     return 0;
 }
 
+extern "C" int muse_select(int i,char *label,size_t cap)
+{
+    const muse_choices_t *q=muse_choices();
+    if (!q || i<0 || i>=q->count || !label || strlen(q->label[i])>=cap) return -1;
+    Link *l=g_link;
+    char interaction[48];
+    make_uuid(interaction,sizeof interaction);
+    cJSON *body=cJSON_CreateObject();
+    cJSON *origin=cJSON_AddObjectToObject(cJSON_AddObjectToObject(body,"metadata"),"message_origin");
+    bool ok=origin && cJSON_AddStringToObject(body,"message",q->label[i]) &&
+        cJSON_AddStringToObject(body,"output_modality","text") &&
+        (!*l->chat_id || cJSON_AddStringToObject(body,"session_id",l->chat_id)) &&
+        cJSON_AddStringToObject(origin,"kind","options_widget") &&
+        cJSON_AddStringToObject(origin,"widget_id",q->widget) &&
+        cJSON_AddStringToObject(origin,"message_id",q->message) &&
+        cJSON_AddNumberToObject(origin,"option_index",i) &&
+        cJSON_AddStringToObject(origin,"interaction_id",interaction);
+    char *json=ok?cJSON_PrintUnformatted(body):nullptr;
+    cJSON_Delete(body);
+    if (!json) return -1;
+    strcpy(label,q->label[i]);
+    l->answered=q->message;
+    int rc=start_chat_turn(l,json,strlen(json),false);
+    cJSON_free(json);
+    return rc;
+}
+
 extern "C" int muse_send_chat(const char *text)
 {
     Link *l = g_link;
     if (!l || !l->connected || !l->session || !text)
         return -1;
-    if (l->turn_active) {
+    if (!muse_can_send()) {
         cb_log("still waiting for the previous reply");
         return -1;
     }
@@ -1785,7 +2138,7 @@ extern "C" int muse_send_voice(const int16_t *pcm, size_t samples)
     Link *l = g_link;
     if (!l || !l->connected || !l->session || !pcm || samples == 0)
         return -1;
-    if (l->turn_active) {
+    if (!muse_can_send()) {
         cb_log("still waiting for the previous reply");
         return -1;
     }
@@ -1793,65 +2146,47 @@ extern "C" int muse_send_voice(const int16_t *pcm, size_t samples)
         cb_log("voice note too long");
         return -1;
     }
-    size_t data_bytes = samples * 2;
-    size_t wav_bytes = 44 + data_bytes;
-    uint8_t *wav = (uint8_t *)malloc(wav_bytes);
-    if (!wav) {
-        cb_log("out of memory for voice note");
-        return -1;
-    }
-    wav_header(wav, MUSE_VOICE_RATE, (uint32_t)data_bytes);
-    memcpy(wav + 44, pcm, data_bytes);
+    if (start_chat_turn(l,nullptr,0,true)) return -1;
+    wav_header(l->voice_header,MUSE_VOICE_RATE,(uint32_t)samples*2);
+    l->voice_data=(const uint8_t*)pcm;
+    l->voice_bytes=samples*2+44;
+    l->voice_offset=0;
+    return 0;
+}
 
-    size_t b64_len = 4 * ((wav_bytes + 2) / 3);
-    char sid[96];
-    if (l->chat_id[0])
-        snprintf(sid, sizeof(sid), ",\"session_id\":\"%s\"", l->chat_id);
-    else
-        sid[0] = '\0';
-    size_t sid_len = strlen(sid);
-    size_t head_len = (sizeof(VOICE_NOTE_HEAD) - 1) + sid_len + (sizeof(VOICE_NOTE_ITEMS) - 1);
-    size_t tail_len = sizeof(VOICE_NOTE_TAIL) - 1;
-    size_t body_len = head_len + b64_len + tail_len;
-    char *body = (char *)malloc(body_len + 1);
-    if (!body) {
-        free(wav);
-        cb_log("out of memory for voice note");
-        return -1;
+// Feed one independently encodable block per tick. All but the last are multiples of three.
+static bool pump_upload(Link *l)
+{
+    static uint8_t raw[3072];
+    static char out[4608];
+    size_t off=l->voice_offset;
+    size_t n=std::min(sizeof raw,l->voice_bytes-off);
+    size_t prefix=off==0 ? 44 : 0;
+    char *p=out;
+    if (!off) {
+        memcpy(raw,l->voice_header,44);
+        p+=sprintf(p,"%s",VOICE_NOTE_HEAD);
+        if (*l->chat_id) p+=sprintf(p,",\"session_id\":\"%s\"",l->chat_id);
+        p+=sprintf(p,"%s",VOICE_NOTE_ITEMS);
     }
-    char *p = body;
-    memcpy(p, VOICE_NOTE_HEAD, sizeof(VOICE_NOTE_HEAD) - 1);
-    p += sizeof(VOICE_NOTE_HEAD) - 1;
-    memcpy(p, sid, sid_len);
-    p += sid_len;
-    memcpy(p, VOICE_NOTE_ITEMS, sizeof(VOICE_NOTE_ITEMS) - 1);
-    p += sizeof(VOICE_NOTE_ITEMS) - 1;
-    b64_encode(wav, wav_bytes, p);
-    p += b64_len;
-    memcpy(p, VOICE_NOTE_TAIL, tail_len);
-    body[body_len] = '\0';
-    free(wav);
-
-    cb_log("voice note: %.1fs, %u PCM bytes, %u body bytes",
-           (double)samples / (double)MUSE_VOICE_RATE, (unsigned)data_bytes, (unsigned)body_len);
-    int rc = start_chat_turn(l, body, body_len, true);
-    free(body);
-    if (rc == 0)
-        cb_log("voice note sent");
-    return rc;
+    memcpy(raw+prefix,l->voice_data+(off+prefix-44),n-prefix);
+    p+=b64_encode(raw,n,p);
+    bool last=off+n==l->voice_bytes;
+    if (last) p+=sprintf(p,"%s",VOICE_NOTE_TAIL);
+    if (!l->post || !send_body_chunk(l,l->post,(uint8_t*)out,p-out,last)) return false;
+    l->voice_offset+=n;
+    if (last) {
+        l->voice_data=nullptr;
+        l->turn_start=net_now_ms();
+    }
+    return true;
 }
 
 extern "C" void muse_cancel_turn(void)
 {
     Link *l = g_link;
-    if (!l)
-        return;
-    l->turn_active = false;
-    l->turn_have_msg = false;
-    l->turn_voice = false;
-    l->turn_heard = false;
-    l->turn_msg_id[0] = 0;
-    l->turn_text.clear();
+    if (!l) return;
+    cancel_turn_state(l);
     set_status(l, MUSE_STATUS_READY, "online");
 }
 
@@ -1861,6 +2196,12 @@ extern "C" void muse_cancel_turn(void)
 
 static void cancel_turn_state(Link *l)
 {
+    l->voice_data = nullptr;
+    if (l->post) {
+        reset_stream(l,l->post,"cancel");
+        free_stream(l,l->post);
+        l->post = 0;
+    }
     l->turn_active = false;
     l->turn_have_msg = false;
     l->turn_voice = false;
@@ -1871,6 +2212,9 @@ static void cancel_turn_state(Link *l)
 
 static void close_chat_streams(Link *l)
 {
+    l->subscribed = false;
+    clear_choices(l);
+    l->recent.clear();
     if (l->sub_stream) {
         reset_stream(l, l->sub_stream, "chat switch");
         free_stream(l, l->sub_stream);
@@ -1899,7 +2243,7 @@ extern "C" int muse_list_chats(void)
     HeaderView hdrs[3];
     size_t nh = 0;
     hdrs[nh++] = {StringView("x-request-id"), StringView(req_id)};
-    hdrs[nh++] = {StringView("x-app-id"), StringView(WEB_APP_ID)};
+    hdrs[nh++] = {StringView("x-app-id"), StringView(l->device.active() ? "musegadget" : WEB_APP_ID)};
     hdrs[nh++] = {StringView("accept"), StringView("application/json")};
     int64_t id = open_stream(l, SK_LIST, "GET", "/api/session/list?include_peer_sidechats=true",
                              hdrs, nh, "", 0, true);
@@ -1928,7 +2272,7 @@ extern "C" int muse_fetch_history(int limit)
     HeaderView hdrs[3];
     size_t nh = 0;
     hdrs[nh++] = {StringView("x-request-id"), StringView(req_id)};
-    hdrs[nh++] = {StringView("x-app-id"), StringView(WEB_APP_ID)};
+    hdrs[nh++] = {StringView("x-app-id"), StringView(l->device.active() ? "musegadget" : WEB_APP_ID)};
     hdrs[nh++] = {StringView("accept"), StringView("application/json")};
     char path[192];
     if (l->chat_id[0])
@@ -1938,6 +2282,7 @@ extern "C" int muse_fetch_history(int limit)
     int64_t id = open_stream(l, SK_HIST, "GET", path, hdrs, nh, "", 0, true);
     if (!id)
         return -1;
+    l->history_start = net_now_ms();
     l->hist_stream = id;
     return 0;
 }
@@ -1965,7 +2310,7 @@ extern "C" int muse_switch_chat(const char *session_id, const char *title)
         cb_log("cannot open /chat/subscribe");
         return -1;
     }
-    set_status(l, MUSE_STATUS_READY, "online");
+    set_status(l, MUSE_STATUS_CONNECTING, "Loading chat...");
     return 0;
 }
 

@@ -1,6 +1,8 @@
 #ifndef MUSE_UI_H
 #define MUSE_UI_H
 
+#include "muse_link.h"
+#include "setup.h"
 #include <stddef.h>
 #include <stdint.h>
 
@@ -12,14 +14,23 @@ typedef struct {
     int have_cookie;
     char error[200];
     char last_log[96];
-    char signin_url[80];    // e.g. "http://192.168.86.15:8080/"
+    setup_view setup;
     int recording;          // 1 while L/R is held and the mic is sampling
     float record_level;     // 0..1 recent mic level (for the meter)
     unsigned record_ms;     // how long the current recording has run
     int autorotate;         // 1 when the motion sensor drives the rotation
 } ui_state_t;
 
-void ui_init(void);
+int ui_setup_tap(const setup_view *view,int px,int py);
+void ui_forget(void);
+void ui_revision(const char *text,int from_last);
+void ui_choices(const muse_choices_t *choices);
+int ui_take_choice(void);
+int ui_take_speech(void);
+const char *ui_reader_text(void);
+int ui_reader_open(void);
+int ui_choice_current(const muse_choices_t *q);
+int ui_init(void);
 void ui_shutdown(void);
 
 // Draw both screens for the current state. now_ms drives animations.

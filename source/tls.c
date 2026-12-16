@@ -41,8 +41,9 @@ static void format_mbed_error(const char *what, int rc)
 static int bio_send(void *ctx, const unsigned char *buf, size_t len)
 {
     tls_t *t = (tls_t *)ctx;
-    int n = net_write_all(t->fd, buf, len, 15000);
-    if (n < 0)
+    int n = net_write_some(t->fd, buf, len, 4);
+    if (n < 0) return MBEDTLS_ERR_NET_SEND_FAILED;
+    if (!n)
         return MBEDTLS_ERR_SSL_WANT_WRITE;
     return n;
 }
@@ -133,6 +134,7 @@ int tls_connect(tls_t *t, int fd, const char *hostname)
     return 0;
 
 fail:
+    tls_close(t);
     return -1;
 }
 
@@ -192,14 +194,10 @@ void tls_close(tls_t *t)
 {
     if (!t->started)
         return;
-    mbedtls_ssl_close_notify(&t->ssl);
     mbedtls_ssl_free(&t->ssl);
     mbedtls_ssl_config_free(&t->conf);
-    if (t->have_ca)
-        mbedtls_x509_crt_free(&t->ca);
-    if (t->have_drbg) {
-        mbedtls_ctr_drbg_free(&t->drbg);
-        mbedtls_entropy_free(&t->entropy);
-    }
+    mbedtls_x509_crt_free(&t->ca);
+    mbedtls_ctr_drbg_free(&t->drbg);
+    mbedtls_entropy_free(&t->entropy);
     t->started = 0;
 }
