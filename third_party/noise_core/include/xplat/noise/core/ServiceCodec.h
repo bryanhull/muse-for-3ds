@@ -30,6 +30,9 @@ enum class ServiceType : int32_t {
   Sentinel = 1,
   Vault = 2,
   Authd = 3,
+  // The VM's Gadget API: Link's control, tunnel and identity streams, and
+  // avatar sync's requests.
+  Gadget = 6,
 };
 
 struct HeaderView {
