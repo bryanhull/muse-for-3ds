@@ -1,6 +1,6 @@
 // ui.c - citro2d interface for Muse for 3DS.
 //
-// Top screen: branded header + status pill; either the QR/LAN sign-in card or
+// Top screen: branded header + status pill; either the SD sign-in card or
 // Jolly (Muse's mascot) with connection state.
 // Bottom screen: chat bubbles with word-wrapped text, streaming reply,
 // typing indicator and an input bar.
@@ -17,7 +17,7 @@
 #include "ui_atlas.h"
 #include "ui_logo.h"
 #include "muse_link.h"
-#include "qrcode.h"
+
 
 // Landscape (upright) canvas sizes, and the portrait canvas used when the
 // screens are rotated: the UI is then laid out 240 wide and turned onto the
@@ -115,6 +115,34 @@ static char s_stream[HIST_TEXT];
 static size_t s_stream_len;
 static int s_stream_on;
 static int s_stream_waiting; // thinking, no text yet
+
+typedef struct {
+    uint16_t offset[HIST_TEXT+1];
+    int count, width;
+    float widest;
+} line_index;
+static line_index cached[MAX_HIST+1], book;
+static char reading[HIST_TEXT];
+static int anchor, speak, unread, touch_row=-1, moved;
+static float hit_top[MAX_HIST], hit_left[MAX_HIST], hit_right[MAX_HIST];
+static muse_choices_t choices;
+static int selected=-1, pending=-1;
+static unsigned choice_generation;
+static int choice_height;
+
+static void copy_text(char *out,const char *text)
+{
+    if (strlen(text)<HIST_TEXT) { strcpy(out,text); return; }
+    const char tail[]=" ... [truncated]";
+    size_t len=HIST_TEXT-sizeof tail;
+    while (((unsigned char)text[len]&192)==128) len--;
+    memcpy(out,text,len);
+    strcpy(out+len,tail);
+}
+
+int ui_take_speech(void) { int v=speak; speak=0; return v; }
+int ui_reader_open(void) { return reading[0]!=0; }
+const char *ui_reader_text(void) { return reading; }
 
 static int s_ver = 1;
 static int s_layout_ver = 0;
@@ -361,14 +389,77 @@ static void picker_choose(void)
     s_pick_touch_on = 0;
 }
 
+static float text_w(int font,const char *text);
+int ui_choice_current(const muse_choices_t *q)
+{
+    return q && q->generation==choice_generation;
+}
+
+void ui_choices(const muse_choices_t *q)
+{
+    if (q) for (int i=0;i<q->count;i++)
+        if (text_w(F_BOLD,q->label[i])>bot_w()-34) { q=NULL; break; }
+    if (!q || choices.generation!=q->generation) {
+        pending=selected=-1;
+        choice_generation=0;
+    }
+    if (q) choices=*q;
+    else memset(&choices,0,sizeof choices);
+    int height=choices.count ? 28*choices.count+4 : 0;
+    if (height!=choice_height) s_ver++;
+    choice_height=height;
+}
+
+int ui_take_choice(void)
+{
+    int v=pending;
+    pending=-1;
+    return choice_generation==choices.generation ? v : -1;
+}
+
+void ui_forget(void)
+{
+    ui_history_clear();
+    ui_stream_reset();
+    ui_clear_avatar();
+    ui_chat_picker_close();
+    ui_chats_set(NULL,0,0,1);
+    ui_chat_set_active(NULL,NULL,0,0);
+    ui_chat_set_loading(0);
+    memset(s_hist,0,sizeof s_hist);
+    memset(s_stream,0,sizeof s_stream);
+    memset(s_chats,0,sizeof s_chats);
+    memset(&s_picker_choice,0,sizeof s_picker_choice);
+    memset(s_chat_title,0,sizeof s_chat_title);
+    memset(s_chat_id,0,sizeof s_chat_id);
+    s_picker_has_choice=s_touch_on=s_touch_input=s_input_tap=0;
+    s_toast[0]=0;
+}
+
+void ui_revision(const char *text,int from_last)
+{
+    if (from_last<0) { ui_history_push(1,text); return; }
+    for (int i=s_hist_n-1;i>=0;i--) {
+        if (s_hist_role[i] && from_last--==0) {
+            copy_text(s_hist[i],text);
+            cached[i].width=0;
+            s_ver++;
+            return;
+        }
+    }
+}
+
 void ui_history_push(int role, const char *text)
 {
     if (s_hist_n == MAX_HIST) {
         memmove(s_hist[0], s_hist[1], sizeof(s_hist[0]) * (MAX_HIST - 1));
         memmove(s_hist_role, s_hist_role + 1, sizeof(s_hist_role[0]) * (MAX_HIST - 1));
         s_hist_n--;
+        for (int i=0;i<MAX_HIST;i++) cached[i].width=0;
     }
-    snprintf(s_hist[s_hist_n], HIST_TEXT, "%s", text);
+    if (role && reading[0]) unread=1;
+    cached[s_hist_n].width=0;
+    copy_text(s_hist[s_hist_n],text);
     s_hist_role[s_hist_n] = role;
     s_hist_n++;
     s_ver++;
@@ -377,7 +468,8 @@ void ui_history_push(int role, const char *text)
 void ui_history_update_last(int role, const char *text)
 {
     if (s_hist_n > 0 && s_hist_role[s_hist_n - 1] == role) {
-        snprintf(s_hist[s_hist_n - 1], HIST_TEXT, "%s", text);
+        cached[s_hist_n-1].width=0;
+        copy_text(s_hist[s_hist_n-1],text);
         s_ver++;
     } else {
         ui_history_push(role, text);
@@ -386,6 +478,10 @@ void ui_history_update_last(int role, const char *text)
 
 void ui_history_clear(void)
 {
+    memset(reading,0,sizeof reading);
+    book.width=anchor=speak=unread=0;
+    touch_row=-1;
+    ui_choices(NULL);
     s_hist_n = 0;
     s_scroll_up = 0;
     s_ver++;
@@ -403,9 +499,11 @@ void ui_stream_begin(void)
 
 void ui_stream_append(const char *text)
 {
+    cached[MAX_HIST].width=0;
     size_t n = strlen(text);
     if (s_stream_len + n >= HIST_TEXT)
         n = HIST_TEXT - 1 - s_stream_len;
+    while (n && ((unsigned char)text[n]&192)==128) n--;
     memcpy(s_stream + s_stream_len, text, n);
     s_stream_len += n;
     s_stream[s_stream_len] = '\0';
@@ -556,6 +654,7 @@ static u32 utf8_next(const char **ps)
 
 static int find_glyph(int font, u32 cp)
 {
+    if (cp>=32 && cp<127) return ui_fonts[font].index[cp-32];
     for (int i = 0; i < UI_CP_COUNT; i++) {
         if (ui_cp_table[i] == cp)
             return ui_fonts[font].index[i];
@@ -651,6 +750,74 @@ static float fit_text(int font, const char *text, float maxw, char *out, size_t 
 static float font_lh(int font)
 {
     return (float)ui_fonts[font].line_h;
+}
+
+// Store only byte offsets. Content changes invalidate the affected row.
+static void index_lines(line_index *idx,int font,const char *text,int width)
+{
+    if (idx->width==width) return;
+    idx->width=width;
+    idx->widest=0;
+    idx->count=0;
+    const char *p=text;
+    while (*p && idx->count<HIST_TEXT) {
+        idx->offset[idx->count++]=(uint16_t)(p-text);
+        const char *start=p,*word=NULL;
+        float w=0,word_w=0;
+        while (*p && *p!='\n') {
+            const char *q=p;
+            u32 cp=utf8_next(&q);
+            if (cp==' ') { word=q; word_w=w; }
+            float step=ui_glyphs[find_glyph(font,cp)].adv/16.0f;
+            if (w+step>width && p!=start) {
+                if (word) { p=word; w=word_w; }
+                break;
+            }
+            w+=step;
+            p=q;
+        }
+        if (*p=='\n') p++;
+        while (*p==' ') p++;
+        if (w>idx->widest) idx->widest=w;
+    }
+    idx->offset[idx->count]=(uint16_t)(p-text);
+}
+
+static void draw_line(const line_index *idx,int i,const char *text,int font,float x,float y)
+{
+    char buf[512];
+    size_t len=idx->offset[i+1]-idx->offset[i];
+    const char *p=text+idx->offset[i];
+    while (len && (p[len-1]=='\n' || p[len-1]==' ')) len--;
+    if (len>=sizeof buf) len=sizeof buf-1;
+    memcpy(buf,p,len);
+    buf[len]=0;
+    text_draw(font,x,y,COL_TEXT,1,buf);
+}
+
+static int reader_rows(void) { return (int)((top_h()-68)/font_lh(F_HEAD)); }
+
+static int reader_start(void)
+{
+    index_lines(&book,F_HEAD,reading,(int)top_w()-32);
+    int line=0;
+    while (line+1<book.count && book.offset[line+1]<=anchor) line++;
+    return line;
+}
+
+static void draw_reader(void)
+{
+    int first=reader_start(), rows=reader_rows();
+    char head[112],page[48];
+    fit_text(F_BOLD,s_chat_is_side?s_chat_title:"Muse",top_w()-126,head,sizeof head);
+    text_draw(F_BOLD,14,9,COL_INK,1,head);
+    snprintf(page,sizeof page,"%d / %d",first/rows+1,(book.count+rows-1)/rows);
+    text_draw(F_SMALL,top_w()-14-text_w(F_SMALL,page),10,COL_ACCENT,1,page);
+    for (int i=0;i<rows && first+i<book.count;i++)
+        draw_line(&book,first+i,reading,F_HEAD,16,34+i*font_lh(F_HEAD));
+    text_centered(F_SMALL,top_w()/2,top_h()-31,COL_ACCENT,1,
+        unread?"New answer below":"Up / Down to turn page");
+    text_centered(F_SMALL,top_w()/2,top_h()-17,COL_DIM,1,"Right: read / stop    B: close");
 }
 
 // Word-wrap into lines[][WRAP_LINE_BYTES]; returns line count.
@@ -964,7 +1131,7 @@ void ui_toast(const char *text, unsigned now_ms)
     s_toast_until = now_ms + TOAST_MS;
 }
 
-void ui_init(void)
+int ui_init(void)
 {
     // Restore the orientation chosen last session (SELECT cycles it).
     FILE *rf = fopen(ROT_FILE, "r");
@@ -975,11 +1142,11 @@ void ui_init(void)
         fclose(rf);
     }
 
-    C3D_Init(C3D_DEFAULT_CMDBUF_SIZE);
-    C2D_Init(C2D_DEFAULT_MAX_OBJECTS);
+    if (!C3D_Init(C3D_DEFAULT_CMDBUF_SIZE)) return 0;
+    if (!C2D_Init(C2D_DEFAULT_MAX_OBJECTS)) { C3D_Fini(); return 0; }
     C2D_Prepare();
 
-    C3D_TexInit(&s_tex, UI_ATLAS_W, UI_ATLAS_H, GPU_LA8);
+    if (!C3D_TexInit(&s_tex, UI_ATLAS_W, UI_ATLAS_H, GPU_LA8)) { C2D_Fini(); C3D_Fini(); return 0; }
     C3D_TexUpload(&s_tex, ui_atlas_la8);
     swizzle_atlas_la8((u8 *)s_tex.data, ui_atlas_la8, UI_ATLAS_W, UI_ATLAS_H);
     C3D_TexFlush(&s_tex);
@@ -999,7 +1166,7 @@ void ui_init(void)
     }
 
     // Muse squiggle mark: same LA8 + swizzle path as the glyph atlas.
-    C3D_TexInit(&s_logo_tex, UI_LOGO_SIZE, UI_LOGO_SIZE, GPU_LA8);
+    if (!C3D_TexInit(&s_logo_tex, UI_LOGO_SIZE, UI_LOGO_SIZE, GPU_LA8)) { C3D_TexDelete(&s_tex); C2D_Fini(); C3D_Fini(); return 0; }
     C3D_TexUpload(&s_logo_tex, ui_logo_la8);
     swizzle_atlas_la8((u8 *)s_logo_tex.data, ui_logo_la8, UI_LOGO_SIZE, UI_LOGO_SIZE);
     C3D_TexFlush(&s_logo_tex);
@@ -1016,6 +1183,8 @@ void ui_init(void)
 
     s_top = C2D_CreateScreenTarget(GFX_TOP, GFX_LEFT);
     s_bottom = C2D_CreateScreenTarget(GFX_BOTTOM, GFX_LEFT);
+    if (!s_top || !s_bottom) { ui_shutdown(); return 0; }
+    return 1;
 }
 
 void ui_shutdown(void)
@@ -1098,7 +1267,7 @@ static void jolly_smile(float cx, float cy, float half_w, float depth, float r, 
 // margin around the character (~94% of its height).
 static void draw_avatar_full(float cx, float cy, float h, unsigned now_ms, int thinking)
 {
-    float t = (float)now_ms * 0.001f;
+    float t = (float)(now_ms%600000u) * 0.001f;
     oval(cx, cy + h * 0.485f, h * 0.215f, h * 0.030f, col_a(COL_SHADOW, 24));
     if (thinking) {
         float pulse = 0.5f + 0.5f * sinf(t * 4.6f);
@@ -1134,7 +1303,7 @@ static void draw_jolly(float cx, float cy, float h, unsigned now_ms, int thinkin
         draw_avatar_full(cx, cy, h, now_ms, thinking);
         return;
     }
-    float t = (float)now_ms * 0.001f;
+    float t = (float)(now_ms%600000u) * 0.001f;
     int blink = jolly_blink(now_ms);
 
     // ground shadow stays put while the body bobs
@@ -1284,7 +1453,7 @@ static void draw_status_pill(const ui_state_t *st, unsigned now_ms)
     float y = ui_portrait() ? 12.0f : 15.0f;
     soft_shadow(x, y, w, h, 15);
     rrect(x, y, w, h, 15, COL_SURFACE);
-    float pulse = 0.65f + 0.35f * sinf((float)now_ms / 260.0f);
+    float pulse = 0.65f + 0.35f * sinf((float)(now_ms%600000u) / 260.0f);
     circle(x + 14, y + h / 2, 3.4f, dot);
     if (st->recording || st->status == MUSE_STATUS_THINKING ||
         st->status == MUSE_STATUS_CONNECTING || st->signin_active)
@@ -1380,102 +1549,20 @@ static void draw_top_header(const ui_state_t *st, unsigned now_ms)
     draw_status_pill(st, now_ms);
 }
 
-static void draw_qr(float x, float y, float size, const char *url)
-{
-    static uint8_t buf[2048];
-    QRCode qr;
-    int version = 2;
-    for (; version <= 8; version++) {
-        if (qrcode_initText(&qr, buf, (uint8_t)version, ECC_LOW, url) == 0)
-            break;
-    }
-    if (version > 8)
-        return;
-    int n = qr.size;
-    float scale = floorf(size / (float)n);
-    if (scale < 1)
-        scale = 1;
-    float qw = scale * n;
-    float ox = x + (size - qw) / 2;
-    float oy = y + (size - qw) / 2;
-    for (int my = 0; my < n; my++) {
-        for (int mx = 0; mx < n; mx++) {
-            if (qrcode_getModule(&qr, (uint8_t)mx, (uint8_t)my))
-                rect(ox + mx * scale, oy + my * scale, scale + 0.4f, scale + 0.4f, COL_INK);
-        }
-    }
-}
-
-static void draw_top_signin(const ui_state_t *st, unsigned now_ms)
+static void draw_top_signin(const ui_state_t *st,unsigned now_ms)
 {
     (void)now_ms;
-    const char *steps[3] = {
-        "1  Open muse.ai and sign in.",
-        "2  DevTools \xE2\x86\x92 Application \xE2\x86\x92 Cookies \xE2\x86\x92 hatch_sess.",
-        ui_portrait() ? "3  Paste the cookie below." : "3  Paste the cookie on the right.",
-    };
-    char lines[MAX_WRAP][WRAP_LINE_BYTES];
-    const char *url = st->signin_url[0] ? st->signin_url : "http://127.0.0.1:8080/";
-    // host:port under the code
-    const char *short_url = url;
-    if (strncmp(short_url, "http://", 7) == 0)
-        short_url += 7;
-    char shown[64];
-    snprintf(shown, sizeof(shown), "%.63s", short_url);
-    size_t sl = strlen(shown);
-    if (sl > 0 && shown[sl - 1] == '/')
-        shown[sl - 1] = '\0';
-
-    if (ui_portrait()) {
-        // Portrait: centred heading, steps wrapped to the narrow width, then
-        // the QR card and a short footer.
-        float W = top_w();
-        text_centered(F_HEAD, W / 2, 112, COL_TEXT, 1.0f, "Sign in on your phone");
-        float y = 142;
-        for (int s = 0; s < 3; s++) {
-            int n = wrap_text(F_BODY, steps[s], W - 32, lines, 4);
-            for (int i = 0; i < n; i++) {
-                text_draw(F_BODY, 16, y, COL_TEXT, 0.86f, lines[i]);
-                y += font_lh(F_BODY);
-            }
-            y += 4;
-        }
-
-        // white card doubles as the QR quiet zone
-        float cw = 164, ch = 132;
-        float cx = (W - cw) / 2, cy = 240;
-        soft_shadow(cx, cy, cw, ch, 18);
-        rrect(cx, cy, cw, ch, 18, COL_SURFACE);
-        draw_qr(cx + (cw - 100) / 2, cy + 5, 100, url);
-        text_centered(F_BOLD, cx + cw / 2, cy + ch - 22, COL_INK, 1.0f, shown);
-
-        text_centered(F_SMALL, W / 2, 378, COL_DIM2, 1.0f,
-                      "Same Wi-Fi \xE2\x80\xA2 stored only on its SD card");
-        return;
+    float x=top_w()/2, y=ui_portrait()?152:90;
+    text_centered(F_HEAD,x,y,COL_TEXT,1,"Sign in with your SD card");
+    text_centered(F_BODY,x,y+30,COL_DIM,1,"Save your Muse session in");
+    text_centered(F_BOLD,x,y+51,COL_ACCENT,1,"/muse/cookie.txt");
+    text_centered(F_BODY,x,y+74,COL_DIM,1,"or once.txt for one session.");
+    text_centered(F_SMALL,x,y+98,COL_DIM,1,"See README for setup. Keep files private.");
+    if (*st->error) {
+        char line[128];
+        fit_text(F_SMALL,st->error,top_w()-12,line,sizeof line);
+        text_centered(F_SMALL,x,y+119,COL_RED,1,line);
     }
-
-    // Landscape: left column with heading + steps, QR card on the right.
-    text_draw(F_HEAD, 16, 88, COL_TEXT, 1.0f, "Sign in on your phone");
-    float y = 116;
-    for (int s = 0; s < 3; s++) {
-        int n = wrap_text(F_BODY, steps[s], 198, lines, 4);
-        for (int i = 0; i < n; i++) {
-            text_draw(F_BODY, 16, y, COL_TEXT, 0.86f, lines[i]);
-            y += font_lh(F_BODY);
-        }
-        y += 4;
-    }
-
-    // right card with QR code (white card doubles as the quiet zone).
-    // Starts below the header card so the two never collide.
-    float cx = 222, cy = 84, cw = 164, ch = 134;
-    soft_shadow(cx, cy, cw, ch, 18);
-    rrect(cx, cy, cw, ch, 18, COL_SURFACE);
-    draw_qr(cx + (cw - 106) / 2, cy + 6, 106, url);
-    text_centered(F_BOLD, cx + cw / 2, cy + ch - 22, COL_INK, 1.0f, shown);
-
-    text_centered(F_SMALL, TOP_W / 2, 222, COL_DIM2, 1.0f,
-                  "Same Wi-Fi as your 3DS \xE2\x80\xA2 stored only on its SD card");
 }
 
 static void draw_top_home(const ui_state_t *st, unsigned now_ms)
@@ -1546,6 +1633,7 @@ static void draw_top(const ui_state_t *st, unsigned now_ms)
     apply_view(TOP_W, TOP_H);
     vgradient(0, 0, top_w(), top_h(), COL_BG_TOP, COL_BG_TOP2);
 
+    if (reading[0] && !st->signin_active) { draw_reader(); return; }
     draw_top_header(st, now_ms);
     if (st->signin_active)
         draw_top_signin(st, now_ms);
@@ -1569,13 +1657,11 @@ static float bubble_text_width(int role)
     return bot_w() - (ui_portrait() ? 44.0f : 88.0f);
 }
 
-static float measure_bubble(int role, const char *text, int *out_lines, char lines[][WRAP_LINE_BYTES])
+static float measure_bubble(int index,int role,const char *text)
 {
-    int n = wrap_text(F_BODY, text, bubble_text_width(role), lines, MAX_WRAP);
-    if (out_lines)
-        *out_lines = n;
-    float lh = font_lh(F_BODY);
-    return n * lh + 2 * BUBBLE_PADY;
+    line_index *idx=&cached[index];
+    index_lines(idx,F_BODY,text,(int)bubble_text_width(role));
+    return idx->count*font_lh(F_BODY)+2*BUBBLE_PADY;
 }
 
 static void ui_layout(void)
@@ -1583,15 +1669,14 @@ static void ui_layout(void)
     if (s_layout_ver == s_ver)
         return;
     s_layout_ver = s_ver;
-    char lines[MAX_WRAP][WRAP_LINE_BYTES];
     float total = 0;
     for (int i = 0; i < s_hist_n; i++) {
-        s_msg_h[i] = measure_bubble(s_hist_role[i], s_hist[i], NULL, lines) + MSG_GAP;
+        s_msg_h[i] = measure_bubble(i,s_hist_role[i],s_hist[i]) + MSG_GAP;
         total += s_msg_h[i];
     }
     if (s_stream_on) {
         if (s_stream_len > 0) {
-            s_stream_h = measure_bubble(1, s_stream, NULL, lines) + MSG_GAP;
+            s_stream_h = measure_bubble(MAX_HIST,1,s_stream) + MSG_GAP;
         } else if (s_stream_waiting) {
             s_stream_h = 30 + MSG_GAP;
         } else {
@@ -1608,24 +1693,17 @@ static void ui_layout(void)
         s_rec_h = 0;
     }
     s_total_h = total;
-    s_scroll_max = total > chat_view_h() ? total - chat_view_h() + 6 : 0;
+    s_scroll_max = total > chat_view_h()-choice_height ? total - chat_view_h()+choice_height + 6 : 0;
     if (s_scroll_up > s_scroll_max)
         s_scroll_up = s_scroll_max;
 }
 
-static void draw_bubble(int role, const char *text, float top)
+static void draw_bubble(int index,int role,const char *text,float top)
 {
-    char lines[MAX_WRAP][WRAP_LINE_BYTES];
-    int n;
-    float bh = measure_bubble(role, text, &n, lines);
-    float lh = font_lh(F_BODY);
-    float max_line = 0;
-    for (int i = 0; i < n; i++) {
-        float lw = text_w(F_BODY, lines[i]);
-        if (lw > max_line)
-            max_line = lw;
-    }
-    float w = max_line + 2 * BUBBLE_PADX + 2;
+    line_index *idx=&cached[index];
+    float bh=measure_bubble(index,role,text);
+    float lh=font_lh(F_BODY);
+    float w=idx->widest+2*BUBBLE_PADX+2;
     float x;
     u32 bg;
     if (role == 0) {
@@ -1637,12 +1715,17 @@ static void draw_bubble(int role, const char *text, float top)
         x = 10;
         bg = COL_BUBBLE;
     }
-    rrect(x, top, w, bh, BUBBLE_R, bg);
-    float ty = top + BUBBLE_PADY;
-    for (int i = 0; i < n; i++) {
-        text_draw(F_BODY, x + BUBBLE_PADX, ty, COL_TEXT, 1.0f, lines[i]);
-        ty += lh;
+    if (index<MAX_HIST) {
+        hit_top[index]=top;
+        hit_left[index]=x;
+        hit_right[index]=x+w;
     }
+    float y0=fmaxf(top,-BUBBLE_R),y1=fminf(top+bh,chat_view_h()+BUBBLE_R);
+    rrect(x,y0,w,y1-y0,BUBBLE_R,bg);
+    float ty=top+BUBBLE_PADY;
+    int first=ty<0?(int)(-ty/lh):0;
+    for (int i=first;i<idx->count && ty+i*lh<chat_view_h();i++)
+        draw_line(idx,i,text,F_BODY,x+BUBBLE_PADX,ty+i*lh);
 }
 
 static void draw_typing_bubble(float top, unsigned now_ms)
@@ -1651,7 +1734,7 @@ static void draw_typing_bubble(float top, unsigned now_ms)
     float w = 52, h = 30;
     rrect(x, top, w, h, 15, COL_BUBBLE);
     for (int i = 0; i < 3; i++) {
-        float ph = sinf((float)now_ms / 180.0f - i * 0.9f);
+        float ph = sinf((float)(now_ms%600000u) / 180.0f - i * 0.9f);
         u8 al = (u8)(80 + 130 * (ph * 0.5f + 0.5f));
         circle(x + 16 + i * 10, top + h / 2, 3.0f, col_a(COL_DIM2, al));
     }
@@ -1667,21 +1750,21 @@ static void draw_recording_bubble(float top, unsigned now_ms)
     float x = bot_w() - 10 - w;
     rrect(x, top, w, h, 17, COL_USER);
 
-    float pulse = 0.5f + 0.5f * sinf((float)now_ms / 220.0f);
+    float pulse = 0.5f + 0.5f * sinf((float)(now_ms%600000u) / 220.0f);
     circle(x + 16, top + h / 2, 7.0f, col_a(COL_RED, (u8)(45 + 55 * pulse)));
     circle(x + 16, top + h / 2, 4.0f, COL_RED);
 
     text_draw(F_BOLD, x + 27, top + (h - font_lh(F_BOLD)) / 2 + 0.5f, COL_TEXT, 1.0f, "Listening");
     float dx = x + 27 + text_w(F_BOLD, "Listening") + 4;
     for (int i = 0; i < 3; i++) {
-        float ph = sinf((float)now_ms / 200.0f - i * 0.8f);
+        float ph = sinf((float)(now_ms%600000u) / 200.0f - i * 0.8f);
         u8 al = (u8)(80 + 150 * (ph * 0.5f + 0.5f));
         circle(dx + i * 6, top + h / 2, 2.0f, col_a(COL_TEXT, al));
     }
 
     float bx = x + 106, cy = top + h / 2;
     for (int i = 0; i < 4; i++) {
-        float wig = 0.25f + 0.25f * sinf((float)now_ms / 150.0f + i * 1.3f);
+        float wig = 0.25f + 0.25f * sinf((float)(now_ms%600000u) / 150.0f + i * 1.3f);
         float lv = s_rec_level * (0.75f + 0.25f * wig) + wig * 0.3f;
         if (lv > 1.0f)
             lv = 1.0f;
@@ -1714,21 +1797,21 @@ static void draw_input_bar(const ui_state_t *st, unsigned now_ms)
 
     if (st->recording) {
         // live recording pill: pulsing red dot, "Listening…", release hint
-        float pulse = 0.5f + 0.5f * sinf((float)now_ms / 220.0f);
+        float pulse = 0.5f + 0.5f * sinf((float)(now_ms%600000u) / 220.0f);
         circle(px + 17, py + ph / 2, 7.5f, col_a(COL_RED, (u8)(50 + 50 * pulse)));
         circle(px + 17, py + ph / 2, 4.2f, COL_RED);
         text_draw(F_BODY, px + 34, py + (ph - font_lh(F_BODY)) / 2, COL_TEXT, 1.0f,
                   "Listening\xE2\x80\xA6");
-        float rw = text_w(F_SMALL, "Release to send");
+        float rw = text_w(F_SMALL, "B cancels");
         text_draw(F_SMALL, px + pw - rw - 12, py + (ph - font_lh(F_SMALL)) / 2, COL_DIM, 1.0f,
-                  "Release to send");
+                  "B cancels");
         return;
     }
 
     const char *hint;
     u32 hint_col;
     if (st->signin_active) {
-        hint = "Waiting for sign-in\xE2\x80\xA6";
+        hint = "Check SD card";
         hint_col = COL_DIM;
     } else if (!st->connected) {
         hint = st->have_cookie ? "Offline \xE2\x80\x94 X to reconnect" : "Press A to sign in";
@@ -1804,7 +1887,7 @@ static void draw_empty_state(const ui_state_t *st, unsigned now_ms)
     u32 sub_col = COL_DIM2;
     if (st->signin_active) {
         title = "Waiting for sign-in";
-        sub = "Scan the QR code on the top screen";
+        sub = "Press A after copying the file";
     } else if (st->connected && s_chat_loading) {
         title = "Loading chat";
         sub = "Fetching the conversation\xE2\x80\xA6";
@@ -2009,7 +2092,7 @@ static void draw_bottom(const ui_state_t *st, unsigned now_ms)
 
     ui_layout();
 
-    float view_h = chat_view_h();
+    float view_h = chat_view_h()-choice_height;
     float y;
     // In a side chat the floating title chip occupies the top ~30 px, so
     // short conversations start below it instead of sliding underneath.
@@ -2022,13 +2105,14 @@ static void draw_bottom(const ui_state_t *st, unsigned now_ms)
     for (int i = 0; i < s_hist_n; i++) {
         float h = s_msg_h[i];
         if (y + h > 0 && y < view_h)
-            draw_bubble(s_hist_role[i], s_hist[i], y);
+            draw_bubble(i,s_hist_role[i], s_hist[i], y);
+        else hit_top[i]=-1000000;
         y += h;
     }
     if (s_stream_on) {
         if (s_stream_len > 0) {
             if (y + s_stream_h > 0 && y < view_h)
-                draw_bubble(1, s_stream, y);
+                draw_bubble(MAX_HIST,1, s_stream, y);
             y += s_stream_h;
         } else if (s_stream_waiting) {
             if (y + s_stream_h > 0 && y < view_h)
@@ -2058,7 +2142,19 @@ static void draw_bottom(const ui_state_t *st, unsigned now_ms)
     draw_toast(now_ms);
     s_z = 0.0f;
 
+    s_z=0.5f;
+    rect(0,chat_view_h(),bot_w(),bot_h()-chat_view_h(),COL_BG_BOT);
+    if (choices.count && st->connected && !st->recording) {
+        float base=chat_view_h()-choice_height;
+        rect(0,base,bot_w(),choice_height,COL_BG_BOT);
+        for(int i=0;i<choices.count;i++) {
+            float y=base+2+i*28;
+            rrect(10,y,bot_w()-20,26,12,COL_USER);
+            text_centered(F_BOLD,bot_w()/2,y+5,COL_INK,1,choices.label[i]);
+        }
+    }
     draw_input_bar(st, now_ms);
+    s_z=0;
 }
 
 // ---------------------------------------------------------------------------
@@ -2068,9 +2164,8 @@ static void draw_bottom(const ui_state_t *st, unsigned now_ms)
 void ui_draw(const ui_state_t *st, unsigned now_ms)
 {
     // Typing indicator: thinking with no streamed text yet.
-    s_stream_waiting = (st->connected && st->status == MUSE_STATUS_THINKING && s_stream_on && s_stream_len == 0);
-    if (s_stream_waiting)
-        s_ver++;
+    int waiting = (st->connected && st->status == MUSE_STATUS_THINKING && s_stream_on && s_stream_len == 0);
+    if (waiting!=s_stream_waiting) { s_stream_waiting=waiting; s_ver++; }
     // Live recording bubble is part of the layout only while L/R is held.
     int rec = st->recording ? 1 : 0;
     if (rec != s_rec_on) {
@@ -2113,6 +2208,16 @@ int ui_handle_input(unsigned keys_down, unsigned keys_held, unsigned now_ms)
     int consumed = 0;
     if (s_picker_open)
         return 0;
+
+    if (reading[0]) {
+        int start=reader_start(),rows=reader_rows();
+        if (keys_down & KEY_B) { reading[0]=0; unread=0; return 1; }
+        if (keys_down & NEWEST_KEYS) speak=1;
+        if (keys_down & SCROLL_UP_KEYS) start=start>rows?start-rows:0;
+        if ((keys_down & SCROLL_DOWN_KEYS) && start+rows<book.count) start+=rows;
+        anchor=book.offset[start];
+        return 1;
+    }
 
     if (keys_down & SCROLL_UP_KEYS) {
         scroll_add(SCROLL_STEP);
@@ -2229,11 +2334,27 @@ void ui_handle_touch(int down, int held, int up, int px, int py)
         return;
     }
 
+    if (down) {
+        selected=-1;
+        if (choices.count && u>=10 && u<bot_w()-10 &&
+            v>=chat_view_h()-choice_height+2 && v<chat_view_h()-2) {
+            selected=(int)((v-chat_view_h()+choice_height-2)/28);
+            choice_generation=choices.generation;
+            return;
+        }
+    } else if (selected>=0) {
+        if (up) { pending=selected; selected=-1; }
+        else if (u<10 || u>=bot_w()-10 ||
+            fabsf(v-(chat_view_h()-choice_height+15+28*selected))>14) selected=-1;
+        return;
+    }
+
     // Input pill rect (same geometry as draw_input_bar).
     float ix = INPUT_PAD_X, iy = chat_view_h() + INPUT_BAR_GAP;
     float iw = bot_w() - INPUT_PAD_X * 2.0f, ih = INPUT_BAR_H;
 
     if (down) {
+        touch_row=-1;
         s_touch_on = 0;
         s_touch_chip = 0;
         s_touch_input = 0;
@@ -2247,7 +2368,12 @@ void ui_handle_touch(int down, int held, int up, int px, int py)
                    v >= NEWEST_CHIP_Y - 4.0f && v <= NEWEST_CHIP_Y + NEWEST_CHIP_H + 4.0f) {
             s_touch_chip = 1;
             s_touch_on = 1;
-        } else if (v < chat_view_h() && s_scroll_max > 0.0f) {
+        } else if (v < chat_view_h()) {
+            moved=0;
+            touch_row=-1;
+            for (int i=0;i<s_hist_n;i++)
+                if (s_hist_role[i] && v>=hit_top[i] && v<hit_top[i]+s_msg_h[i]-MSG_GAP &&
+                    u>=hit_left[i] && u<hit_right[i]) touch_row=i;
             // Drag the conversation like a touch list: pulling down reveals
             // older messages, pushing up returns toward the newest.
             s_touch_on = 1;
@@ -2281,6 +2407,7 @@ void ui_handle_touch(int down, int held, int up, int px, int py)
                 s_touch_chip = 0;
             return;
         }
+        if (fabsf(v-s_touch_y0)>5) moved=1;
         float ns = s_touch_scroll0 + (v - s_touch_y0);
         if (ns < 0)
             ns = 0;
@@ -2292,6 +2419,11 @@ void ui_handle_touch(int down, int held, int up, int px, int py)
     if (up) {
         if (s_touch_chip)
             s_scroll_up = 0; // tapped "Newest": jump back to the latest message
+        else if (!moved && touch_row>=0 && touch_row<s_hist_n) {
+            copy_text(reading,s_hist[touch_row]);
+            book.width=anchor=unread=0;
+        }
+        touch_row=-1;
         s_touch_on = 0;
         s_touch_chip = 0;
     }

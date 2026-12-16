@@ -1,10 +1,7 @@
 // muse-for-3ds - Meta Muse chat client + gadget for the Nintendo 3DS.
 //
 // Flow:
-//   first run  -> a LAN page (QR on the top screen) asks for the hatch_sess
-//                 cookie from muse.ai
-//   every run  -> web chain (muse.ai) -> hatch.metaaivm.com /v1/noise
-//                 WebSocket + Noise XX -> link.register -> /chat/subscribe
+//   sign in    -> SD credential, verified HTTPS, gateway and subscription
 //   chat       -> A opens the software keyboard, /chat/stream sends the text,
 //                 replies stream back over /chat/subscribe
 //   voice      -> hold L or R to record the mic, release to send a voice note
@@ -24,11 +21,11 @@
 #include "motion.h"
 #include "net.h"
 #include "platform.h"
-#include "signin_server.h"
+#include "speech.h"
 #include "ui.h"
 #include "voice.h"
 
-#define SIGNIN_PORT 8080
+#include <errno.h>
 
 static ui_state_t g_ui;
 static FILE *g_logfile = NULL;
@@ -42,7 +39,16 @@ static const char *AUTOROT_FILE = "sdmc:/muse/autorotate.txt";
 static int g_ptt_recording = 0; // mic is sampling this press
 static int g_ptt_latched = 0;   // auto-finished at max length; wait for release
 static int g_voice_turn = 0;    // a voice note is awaiting transcript/reply
-static unsigned g_voice_sent_ms = 0;
+static char draft[1024], owner[160], resume_id[64], resume_title[96];
+static int resume_side, retry_count, sleeping, wake_pending;
+static unsigned next_retry;
+static aptHookCookie hook;
+static void lifecycle(APT_HookType type, void *unused)
+{
+    (void)unused;
+    if (type == APTHOOK_ONSUSPEND || type == APTHOOK_ONSLEEP) sleeping = 1;
+    if (type == APTHOOK_ONRESTORE || type == APTHOOK_ONWAKEUP) wake_pending = 1;
+}
 
 // Side chats: cached picker rows and the "brand-new side chat" flag (its first
 // message creates it on the server, until then it has no history).
@@ -60,13 +66,6 @@ static void filelog(const char *fmt, ...)
     va_end(ap);
     fputc('\n', g_logfile);
     fflush(g_logfile);
-}
-
-static void update_signin_url(void)
-{
-    char ip[64] = "127.0.0.1";
-    net_local_ip(ip, sizeof(ip));
-    snprintf(g_ui.signin_url, sizeof(g_ui.signin_url), "http://%s:%d/", ip, SIGNIN_PORT);
 }
 
 // ---------------------------------------------------------------------------
@@ -96,20 +95,21 @@ static void on_delta(const char *text)
 static void on_done(const char *full)
 {
     g_voice_turn = 0;
-    ui_history_push(1, (full && full[0]) ? full : "");
+    if (full && full[0]) ui_history_push(1, full);
+    memset(draft,0,sizeof(draft));
     ui_stream_reset();
 }
 
 // Transcript of the voice note: replace the "Voice note" placeholder bubble.
 static void on_heard(const char *text)
 {
-    filelog("heard: %s", text);
+    filelog("transcript received");
     ui_history_update_last(0, text);
     if (g_side_new && text && text[0]) {
         // First turn of a new side chat: title it from the transcript.
         g_side_new = 0;
         char t[96];
-        snprintf(t, sizeof(t), "%s", text);
+        snprintf(t, sizeof(t), "%.95s", text);
         for (char *p = t; *p; p++)
             if (*p == '\n' || *p == '\r')
                 *p = ' ';
@@ -119,11 +119,9 @@ static void on_heard(const char *text)
 
 static void on_chat_changed(const char *session_id, const char *title, int is_side)
 {
-    if (!is_side)
-        g_side_new = 0;
+    if (!is_side) g_side_new = 0;
     ui_chat_set_active(session_id, title, is_side, is_side && g_side_new);
-    filelog("active chat: %s (%.40s)%s", is_side ? "side" : "main",
-            title ? title : "", g_side_new ? " [new]" : "");
+    filelog("chat changed");
 }
 
 // Current Muse avatar arrived (JPEG from the VM Gadget API): decode, show, cache.
@@ -312,7 +310,8 @@ static int ask_input(char *out, size_t cap)
     swkbdSetValidation(&swkbd, SWKBD_NOTEMPTY_NOTBLANK, 0, 0);
     swkbdSetButton(&swkbd, SWKBD_BUTTON_LEFT, "Cancel", false);
     swkbdSetButton(&swkbd, SWKBD_BUTTON_RIGHT, "Send", true);
-    static char tmp[1024];
+    char tmp[1024];
+    if (*draft) swkbdSetInitialText(&swkbd,draft);
     SwkbdButton b = swkbdInputText(&swkbd, tmp, sizeof(tmp));
     if (b != SWKBD_BUTTON_RIGHT)
         return 0;
@@ -325,18 +324,23 @@ static int ask_input(char *out, size_t cap)
 static void compose_and_send(void)
 {
     char text[1024];
-    if (!ask_input(text, sizeof(text)))
+    speech_stop();
+    if (!muse_can_send() || !ask_input(text, sizeof(text)))
         return;
-    ui_history_push(0, text);
-    ui_stream_begin();
+    snprintf(draft,sizeof(draft),"%s",text);
+    if (sleeping || wake_pending) return;
     if (muse_send_chat(text) != 0) {
         ui_stream_reset();
         ui_history_push(1, "Couldn't send that - try reconnecting with X.");
-    } else if (g_side_new) {
+        return;
+    }
+    ui_history_push(0, text);
+    ui_stream_begin();
+    if (g_side_new) {
         // First message creates the side chat; title it locally.
         g_side_new = 0;
         char t[96];
-        snprintf(t, sizeof(t), "%s", text);
+        snprintf(t, sizeof(t), "%.95s", text);
         for (char *p = t; *p; p++)
             if (*p == '\n' || *p == '\r')
                 *p = ' ';
@@ -344,14 +348,53 @@ static void compose_and_send(void)
     }
 }
 
-static void start_signin(void)
+static void clear_account_ui(void)
 {
-    if (signin_server_start(SIGNIN_PORT) == 0) {
-        g_ui.signin_active = 1;
-        on_log("sign-in page ready");
-    } else {
-        snprintf(g_ui.error, sizeof(g_ui.error), "could not start the sign-in server");
-    }
+    ptt_abort();
+    speech_stop();
+    memset(draft,0,sizeof(draft));
+    memset(owner,0,sizeof(owner));
+    memset(resume_id,0,sizeof(resume_id));
+    memset(resume_title,0,sizeof(resume_title));
+    resume_side = g_side_new = g_chat_n = retry_count = 0;
+    memset(g_chat_items,0,sizeof(g_chat_items));
+    ui_forget();
+    g_ui.connected = g_ui.have_cookie = 0;
+    g_ui.status = MUSE_STATUS_IDLE;
+    memset(g_ui.error,0,sizeof(g_ui.error));
+    memset(g_ui.detail,0,sizeof(g_ui.detail));
+    memset(g_ui.last_log,0,sizeof(g_ui.last_log));
+}
+
+static void forget_account(void)
+{
+    clear_account_ui();
+    int failed = muse_forget();
+    if (avatar_forget()) failed = 1;
+    if (g_logfile) { fclose(g_logfile); g_logfile = NULL; }
+    if (remove("sdmc:/muse/app.log") && errno != ENOENT) failed = 1;
+    g_ui.signin_active = 1;
+    if (failed) snprintf(g_ui.error,sizeof(g_ui.error),"SD erase failed. Remove files manually.");
+}
+
+static void on_failure(const char *reason)
+{
+    g_voice_turn = 0;
+    ui_stream_reset();
+    ui_toast(reason, net_now_ms());
+}
+
+static void reconnect_later(void)
+{
+    ptt_abort();
+    ui_stream_reset();
+    ui_chat_picker_close();
+    g_ui.connected = 0;
+    g_ui.status = MUSE_STATUS_ERROR;
+    if (!retry_count) retry_count = 1;
+    next_retry = net_now_ms() + (1000u << retry_count);
+    snprintf(g_ui.error,sizeof(g_ui.error), retry_count >= 4 ?
+        "Offline. X retries." : "Offline. Retrying... X retries now.");
 }
 
 static unsigned g_avatar_fetch_ms = 0;
@@ -362,7 +405,20 @@ static void try_connect(void)
     g_ui.error[0] = '\0';
     g_ui.status = MUSE_STATUS_CONNECTING;
     snprintf(g_ui.detail, sizeof(g_ui.detail), "connecting...");
-    if (muse_connect(err, sizeof(err)) == 0) {
+    int rc = muse_connect(err, sizeof(err));
+    if (!rc) {
+        if (*owner && strcmp(owner,muse_vm_id())) {
+            clear_account_ui();
+            avatar_forget();
+        }
+        snprintf(owner,sizeof(owner),"%s",muse_vm_id());
+        g_ui.signin_active = 0;
+        g_ui.have_cookie = 1;
+        if (resume_side && muse_switch_chat(resume_id,resume_title)) {
+            muse_disconnect();
+            reconnect_later();
+            return;
+        }
         g_ui.connected = 1;
         g_ui.error[0] = '\0';
         // Refresh the current Muse avatar from the VM's Gadget API.
@@ -370,8 +426,13 @@ static void try_connect(void)
         muse_fetch_avatar();
         g_avatar_fetch_ms = net_now_ms();
     } else {
-        g_ui.connected = 0;
-        snprintf(g_ui.error, sizeof(g_ui.error), "%s", err[0] ? err : "connection failed");
+        if (rc == MUSE_AUTH_REJECTED) {
+            forget_account();
+            if (!g_ui.error[0]) snprintf(g_ui.error,sizeof(g_ui.error),"Sign-in expired. Replace SD cookie.");
+            return;
+        }
+        reconnect_later();
+        snprintf(g_ui.error, sizeof(g_ui.error), "%s / X retries", err[0] ? err : "connection failed");
         filelog("connect failed: %s", g_ui.error);
         on_log("connect failed");
     }
@@ -387,7 +448,7 @@ int main(int argc, char **argv)
     (void)argv;
 
     gfxInitDefault();
-    ui_init();
+    if (!ui_init()) { gfxExit(); return 1; }
 
     mkdir("sdmc:/muse", 0777);
     g_logfile = fopen("sdmc:/muse/app.log", "w");
@@ -417,13 +478,13 @@ int main(int argc, char **argv)
 
     muse_callbacks_t cbs = {on_status, on_delta, on_done, on_log, on_heard,
                             on_chats, on_history_begin, on_history_msg, on_history_end,
-                            on_chat_changed, on_avatar};
+                            on_chat_changed, on_avatar, on_failure, ui_revision};
     muse_link_set_callbacks(&cbs);
 
     if (net_init() != 0) {
         snprintf(g_ui.error, sizeof(g_ui.error), "Wi-Fi failed to start");
         g_ui.status = MUSE_STATUS_ERROR;
-        for (;;) {
+        while (aptMainLoop()) {
             hidScanInput();
             u32 kd = hidKeysDown();
             if (kd & KEY_START)
@@ -431,26 +492,13 @@ int main(int argc, char **argv)
             rotation_step(kd);
             ui_draw(&g_ui, net_now_ms());
         }
-        ui_shutdown();
-        gfxExit();
-        return 0;
+        goto cleanup;
     }
 
-    update_signin_url();
-
-    char cookie[MUSE_COOKIE_MAX];
-    g_ui.have_cookie = muse_cookie_load(cookie, sizeof(cookie));
-    if (g_ui.have_cookie) {
-        ui_draw(&g_ui, net_now_ms());
-        try_connect();
-        if (!g_ui.connected) {
-            if (strstr(g_ui.error, "cookie rejected"))
-                remove("sdmc:/muse/cookie.txt");
-            g_ui.have_cookie = 0;
-        }
-    }
-    if (!g_ui.connected && !g_ui.signin_active)
-        start_signin();
+    aptHook(&hook,lifecycle,NULL);
+    g_ui.have_cookie = muse_has_credentials();
+    if (g_ui.have_cookie) try_connect();
+    else g_ui.signin_active = 1;
 
     while (aptMainLoop()) {
         hidScanInput();
@@ -460,6 +508,23 @@ int main(int argc, char **argv)
 
         if (down & KEY_START)
             break;
+        if (sleeping || wake_pending) {
+            sleeping = wake_pending = 0;
+            speech_stop();
+            if (g_ui.connected) {
+                muse_disconnect();
+                reconnect_later();
+            }
+            continue;
+        }
+        speech_pump();
+        if (down & KEY_Y) { forget_account(); ui_draw(&g_ui,net_now_ms()); continue; }
+        if (g_ptt_recording && (down & (KEY_B|KEY_X))) {
+            ptt_abort();
+            g_ptt_latched = 1;
+            ui_toast("Cancelled",net_now_ms());
+            down &= ~KEY_B;
+        }
 
         // SELECT cycles the screen orientation (upright -> 90 deg clockwise
         // -> 90 deg counter-clockwise -> upright); ZL toggles accelerometer
@@ -476,9 +541,10 @@ int main(int argc, char **argv)
             ui_chat_picker_input(down, held, now);
             down &= ~(KEY_UP | KEY_DOWN | KEY_RIGHT | KEY_CSTICK_UP | KEY_CSTICK_DOWN |
                       KEY_CSTICK_RIGHT | KEY_A | KEY_B);
-        } else if (ui_handle_input(down, held, now)) {
+        } else if (!g_ptt_recording && ui_handle_input(down, held, now)) {
+            if ((down & KEY_B) && !g_ptt_recording) speech_stop();
             down &= ~(KEY_UP | KEY_DOWN | KEY_RIGHT | KEY_CSTICK_UP | KEY_CSTICK_DOWN |
-                      KEY_CSTICK_RIGHT);
+                      KEY_CSTICK_RIGHT | KEY_B);
         }
         {
             touchPosition tp;
@@ -486,7 +552,7 @@ int main(int argc, char **argv)
             int t_down = (down & KEY_TOUCH) != 0;
             int t_held = (held & KEY_TOUCH) != 0 && !t_down;
             int t_up = (released & KEY_TOUCH) != 0;
-            if (t_down || t_held || t_up)
+            if (!g_ptt_recording && (t_down || t_held || t_up))
                 ui_handle_touch(t_down, t_held, t_up, (int)tp.px, (int)tp.py);
         }
         // A tap on the input pill ("A Message") opens the composer, just like A.
@@ -497,6 +563,9 @@ int main(int argc, char **argv)
             ui_chat_item_t chosen;
             if (ui_chat_picker_take(&chosen)) {
                 ptt_abort();
+                speech_stop();
+                memset(draft,0,sizeof(draft));
+                resume_side = 0;
                 if (chosen.is_new) {
                     g_side_new = 1;
                     ui_history_clear();
@@ -515,7 +584,7 @@ int main(int argc, char **argv)
                     if (muse_switch_chat(chosen.is_main ? NULL : chosen.id,
                                          chosen.is_main ? NULL : chosen.title) == 0) {
                         ui_chat_set_loading(1);
-                        filelog("ui: switch to %s", chosen.is_main ? "main" : chosen.id);
+                        filelog("chat switched");
                     } else {
                         ui_chat_set_loading(0);
                         ui_history_push(1, "Couldn't switch chats - try reconnecting with X.");
@@ -524,35 +593,30 @@ int main(int argc, char **argv)
             }
         }
 
-        if (g_ui.signin_active) {
-            if (signin_server_poll()) {
-                signin_server_stop();
-                g_ui.signin_active = 0;
-                g_ui.have_cookie = 1;
-                g_ui.error[0] = '\0';
-                on_log("cookie received");
-                try_connect();
-                if (!g_ui.connected && strstr(g_ui.error, "cookie rejected")) {
-                    // The cookie was rejected: forget it and reopen sign-in so
-                    // the user can paste a fresh one.
-                    remove("sdmc:/muse/cookie.txt");
-                    g_ui.have_cookie = 0;
+        if (!g_ui.connected) {
+            if ((down & (KEY_A|KEY_X)) || tap_input ||
+                (retry_count && retry_count < 4 && (int32_t)(now-next_retry)>=0)) {
+                if (!muse_has_credentials()) {
+                    g_ui.signin_active = 1;
+                    retry_count = 0;
+                    snprintf(g_ui.error,sizeof(g_ui.error),"No valid SD credential found.");
+                } else {
                     g_ui.signin_active = 0;
-                    start_signin();
+                    if ((down & (KEY_A|KEY_X)) || tap_input) retry_count = 0;
+                    retry_count++;
+                    try_connect();
                 }
-            } else if (down & KEY_B) {
-                signin_server_stop();
-                g_ui.signin_active = 0;
             }
-        } else if (g_ui.connected) {
+        } else {
             // While the chat picker sheet is open the link still pumps, but
             // chat actions (PTT, type, reconnect, sign out) wait for it to close.
             int sheet = ui_chat_picker_is_open();
             // Push-to-talk: hold L or R to record the microphone, release to
             // send the take as a Muse voice note.
-            int ptt_held = !sheet && (hidKeysHeld() & (KEY_L | KEY_R)) != 0;
+            int ptt_held = (hidKeysHeld() & (KEY_L | KEY_R)) != 0;
             if (!sheet && !g_ptt_recording && !g_ptt_latched && (down & (KEY_L | KEY_R)) &&
-                g_ui.status != MUSE_STATUS_THINKING) {
+                muse_can_send()) {
+                speech_stop();
                 if (voice_record_start() == 0) {
                     g_ptt_recording = 1;
                     g_ui.recording = 1;
@@ -593,12 +657,13 @@ int main(int argc, char **argv)
                             ui_chat_set_active(muse_active_chat_id(), "Voice note", 1, 0);
                         }
                         g_voice_turn = 1;
-                        g_voice_sent_ms = net_now_ms();
+                        memset(draft,0,sizeof(draft));
                         g_ui.status = MUSE_STATUS_THINKING;
                         snprintf(g_ui.detail, sizeof(g_ui.detail), "sending voice note...");
                         ui_draw(&g_ui, net_now_ms());
                         if (muse_send_voice(pcm, samples) != 0) {
                             g_voice_turn = 0;
+                            g_ui.status = MUSE_STATUS_READY;
                             ui_stream_reset();
                             ui_history_push(1, "Couldn't send that voice note - try reconnecting with X.");
                         }
@@ -608,67 +673,58 @@ int main(int argc, char **argv)
             if (!ptt_held)
                 g_ptt_latched = 0;
 
-            if (muse_poll(16) < 0) {
-                g_ui.connected = 0;
-                ptt_abort();
-                ui_chat_picker_close();
-                if (g_ui.error[0] == '\0')
-                    snprintf(g_ui.error, sizeof(g_ui.error), "connection lost - press X to retry");
+            int waiting = muse_busy();
+            if (muse_poll(3) < 0) {
+                if (waiting) ui_toast("Check delivery before retry",now);
+                reconnect_later();
+                continue;
+            }
+            if (muse_can_send()) {
+                retry_count = 0;
+                resume_side = muse_active_is_side();
+                snprintf(resume_id,sizeof(resume_id),"%s",muse_active_chat_id());
+                snprintf(resume_title,sizeof(resume_title),"%s",muse_active_chat_title());
             }
             // Pick up an avatar changed on the phone while we stayed connected.
             if (g_ui.connected && (int32_t)(now - g_avatar_fetch_ms) >= 10 * 60 * 1000) {
                 g_avatar_fetch_ms = now;
                 muse_fetch_avatar();
             }
-            // Give up on a voice note that never gets a reply.
-            if (g_voice_turn && g_ui.status == MUSE_STATUS_THINKING &&
-                (int32_t)(net_now_ms() - g_voice_sent_ms) > 60000) {
-                g_voice_turn = 0;
-                muse_cancel_turn();
-                ui_stream_reset();
-                ui_history_push(1, "No reply from Muse - try again.");
-            }
-            if (down & KEY_B) {
+            if (down & KEY_B && !g_ptt_recording && !g_ptt_latched) {
                 ui_chat_picker_open();
                 refresh_chat_list();
                 filelog("ui: chat picker open");
             }
-            if (((down & KEY_A) || (tap_input && !sheet)) && !g_ptt_recording)
+            if (ui_take_speech() && !g_ptt_recording && speech_toggle(ui_reader_text())<0)
+                ui_toast("Audio unavailable",now);
+            int choice = ui_take_choice();
+            if (choice >= 0 && !g_ptt_recording && muse_can_send() &&
+                ui_choice_current(muse_choices())) {
+                char label[96];
+                memset(draft,0,sizeof draft);
+                if (!muse_select(choice,label,sizeof(label))) {
+                    ui_history_push(0,label);
+                    ui_stream_begin();
+                }
+            } else if (((down & KEY_A) || (tap_input && !sheet)) && !g_ptt_recording && muse_can_send())
                 compose_and_send();
             if (down & KEY_X) {
+                speech_stop();
                 ptt_abort();
                 muse_disconnect();
                 g_ui.connected = 0;
                 ui_chat_picker_close();
                 try_connect();
-            }
-            if (down & KEY_Y) {
-                ptt_abort();
-                muse_disconnect();
-                g_ui.connected = 0;
-                ui_chat_picker_close();
-                remove("sdmc:/muse/cookie.txt");
-                g_ui.have_cookie = 0;
-                start_signin();
-            }
-        } else {
-            if ((down & KEY_A) || tap_input) {
-                start_signin();
-            } else if (down & KEY_X) {
-                try_connect();
-            } else if (down & KEY_Y) {
-                remove("sdmc:/muse/cookie.txt");
-                g_ui.have_cookie = 0;
-                start_signin();
             }
         }
-
-        update_signin_url();
+        ui_choices(g_ptt_recording ? NULL : muse_choices());
         ui_draw(&g_ui, net_now_ms());
     }
 
-    muse_disconnect();
-    signin_server_stop();
+    aptUnhook(&hook);
+cleanup:
+    speech_stop();
+    muse_forget_memory();
     net_exit();
     voice_shutdown();
     motion_shutdown();

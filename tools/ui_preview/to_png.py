@@ -16,7 +16,7 @@ import sys
 from PIL import Image
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-OUT = os.path.join(HERE, "out")
+OUT = sys.argv[1] if len(sys.argv)>1 else os.path.join(HERE,"out")
 W = 400
 BG = (17, 17, 18)
 
@@ -43,6 +43,8 @@ def held_view(name, t, b):
 
 def main():
     tops = sorted(glob.glob(os.path.join(OUT, "*_top.ppm")))
+    if len(sys.argv)>2 and sys.argv[2]:
+        tops=[p for p in tops if os.path.basename(p)==sys.argv[2]+"_top.ppm"]
     if not tops:
         print("no frames found in", OUT)
         return 1

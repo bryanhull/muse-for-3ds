@@ -6,7 +6,7 @@ source/ui.c pixel-for-pixel on a software framebuffer (400x240 top screen,
 320x240 bottom screen). This script only dresses them up:
 
   * docs/screenshots/hero.png       - README banner (logo, tagline, chat mockup)
-  * docs/screenshots/signin.png     - QR sign-in screen
+  * docs/screenshots/signin.png     - SD sign-in screen
   * docs/screenshots/home.png       - idle home screen with Jolly
   * docs/screenshots/chat.png       - conversation with a streaming reply
   * docs/screenshots/recording.png  - push-to-talk recording (holding L/R)
@@ -406,10 +406,12 @@ def make_feature(frames, scenario, path, sideways=None):
 def main():
     os.makedirs(OUT_DIR, exist_ok=True)
     names = ["signin", "home", "chat", "thinking", "recording", "voice",
-             "recording_cw", "autorotate_cw"]
+             "recording_cw", "autorotate_cw", "reader", "choices"]
     frames = render_frames(names)
 
     make_hero(frames, os.path.join(OUT_DIR, "hero.png"))
+    for name in ("reader", "choices"):
+        make_feature(frames, name, os.path.join(OUT_DIR, name + ".png"))
     make_feature(frames, "signin", os.path.join(OUT_DIR, "signin.png"))
     make_feature(frames, "home", os.path.join(OUT_DIR, "home.png"))
     make_feature(frames, "chat", os.path.join(OUT_DIR, "chat.png"))

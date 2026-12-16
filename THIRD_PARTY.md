@@ -11,6 +11,7 @@
 
 Project-local overrides:
 
+- noise_core includes the Gadget service enum value 6 for the VM API.
 - `include/muse_mbedtls_config.h` — mbedTLS config for the 3DS: hardware entropy
   via `sslcGenerateRandomData`, wall clock + ms clock via `osGetTime()`, no
   filesystem, no net/timing helpers, no persistent PSA store.
@@ -24,3 +25,11 @@ Wire-protocol behaviour follows the public references:
 - `facebookincubator/muse-gadget-sdk` (Linux Python client: `musegadget/noise/*`)
 - `dan1t0/muse-esp32-unchained` (web-session auth chain + chat session)
 - `muse-gadget-psp` (handheld no-BLE precedent)
+
+## Speech
+
+[Mattias Gustavsson’s speech.h](https://github.com/mattiasgustavsson/libs/blob/main/speech.h)
+is vendored in third_party/speech (upstream Git blob da925bf0ea54e29a0195309785760d87633fd596,
+trailing whitespace removed). See the embedded public domain dedication and
+license notices, including credit to SoLoud and rsynth. The application supplies
+its own bounded allocator in source/speech.c.

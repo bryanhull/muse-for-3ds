@@ -13,15 +13,21 @@ ROOT=../..
 
 export ZIG_GLOBAL_CACHE_DIR="$(pwd)/.zig-global"
 export ZIG_LOCAL_CACHE_DIR="$(pwd)/.zig-cache"
+if command -v cygpath >/dev/null; then
+  export ZIG_GLOBAL_CACHE_DIR="$(cygpath -w "$ZIG_GLOBAL_CACHE_DIR")"
+  export ZIG_LOCAL_CACHE_DIR="$(cygpath -w "$ZIG_LOCAL_CACHE_DIR")"
+fi
 
 python -m ziglang cc -std=gnu11 -O2 \
-  -I stub_include -I "$ROOT/include" -I "$ROOT/third_party/qrcode/src" \
-  "$ROOT/source/ui.c" "$ROOT/third_party/qrcode/src/qrcode.c" preview.c \
+  -I stub_include -I "$ROOT/include" \
+  "$ROOT/source/ui.c" preview.c \
   -o preview.exe -lm
 
+out="${2:-out}"
+mkdir -p "$out"
 if [ -x ./preview.exe ]; then
   ./preview.exe "$@"
 else
   ./preview "$@"
 fi
-python to_png.py
+python to_png.py "$out" "${1:-}"

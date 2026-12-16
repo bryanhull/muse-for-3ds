@@ -93,9 +93,9 @@ static void fill_screen(float *screen, int w, int h, u32 clr)
 // stub API
 // ---------------------------------------------------------------------------
 
-void C3D_Init(int cmd_buf_size) { (void)cmd_buf_size; }
+int C3D_Init(int cmd_buf_size) { (void)cmd_buf_size; return 1; }
 void C3D_Fini(void) {}
-void C2D_Init(int max_objects) { (void)max_objects; }
+int C2D_Init(int max_objects) { (void)max_objects; return 1; }
 void C2D_Prepare(void) {}
 void C2D_Fini(void) {}
 
@@ -473,10 +473,10 @@ int main(int argc, char **argv)
     if (argc > 2)
         g_out_dir = argv[2];
 
-    ui_init();
+    if (!ui_init()) return 1;
     ui_state_t st;
 
-    // 1. sign-in screen (QR + steps)
+    // 1. sign-in screen (SD setup)
     begin_state(&st, MUSE_STATUS_IDLE, "starting...", 0, 1, 0);
     snprintf(st.last_log, sizeof(st.last_log), "sign-in page ready");
     render("signin", &st, 1000);
@@ -622,6 +622,18 @@ int main(int argc, char **argv)
     ui_chat_set_active("", "Main chat", 0, 0);
     ui_chats_set(NULL, 0, 0, 1);
 
+    begin_state(&st,MUSE_STATUS_READY,"online",1,0,1);
+    ui_history_push(1,"The Moon travels around Earth about once a month. Its shape looks different each night because we see different portions of the sunlit half. Look for the thin crescent low in the west just after sunset.");
+    ui_draw(&st,5000);
+    ui_handle_touch(1,0,0,50,32);
+    ui_handle_touch(0,0,1,0,0);
+    render("reader",&st,5100);
+    render_rot("reader_cw",&st,5100,1);
+    render_rot("reader_ccw",&st,5100,2);
+    muse_choices_t q={.generation=1,.count=2,.label={"Show the phases","Tell me about eclipses"}};
+    ui_choices(&q);
+    render("choices",&st,5200);
+    render_rot("choices_cw",&st,5200,1);
     ui_shutdown();
     return 0;
 }

@@ -1,6 +1,7 @@
 #ifndef MUSE_UI_H
 #define MUSE_UI_H
 
+#include "muse_link.h"
 #include <stddef.h>
 #include <stdint.h>
 
@@ -19,7 +20,15 @@ typedef struct {
     int autorotate;         // 1 when the motion sensor drives the rotation
 } ui_state_t;
 
-void ui_init(void);
+void ui_forget(void);
+void ui_revision(const char *text,int from_last);
+void ui_choices(const muse_choices_t *choices);
+int ui_take_choice(void);
+int ui_take_speech(void);
+const char *ui_reader_text(void);
+int ui_reader_open(void);
+int ui_choice_current(const muse_choices_t *q);
+int ui_init(void);
 void ui_shutdown(void);
 
 // Draw both screens for the current state. now_ms drives animations.

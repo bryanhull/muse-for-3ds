@@ -1,6 +1,6 @@
 # Muse for 3DS
 
-Meta Muse chat client + gadget for the Nintendo 3DS (tested on Azahar / New 3DS),
+Meta Muse chat client + gadget for the Nintendo 3DS (development build),
 with a citro2d interface restyled after the Muse phone app's light theme:
 near-white `#FAFAFA` canvas, floating white pills and cards with soft shadows,
 the official Muse squiggle in a round logo pill, Jolly (Muse's default mascot,
@@ -15,9 +15,9 @@ All shots are rendered from `source/ui.c` itself at the 3DS's native
 400x240 / 320x240 screens (via the host preview harness, dressed up by
 `tools/make-screenshots.py`).
 
-| Sign in from your phone | Home | Chat |
+| SD card setup | Home | Chat |
 | --- | --- | --- |
-| ![Sign-in screen with QR code](docs/screenshots/signin.png) | ![Home screen with Jolly](docs/screenshots/home.png) | ![Chat with a streaming reply](docs/screenshots/chat.png) |
+| ![Sign-in instructions](docs/screenshots/signin.png) | ![Home screen with Jolly](docs/screenshots/home.png) | ![Chat with a streaming reply](docs/screenshots/chat.png) |
 | **Push-to-talk** — hold `L`/`R` to record a voice note | **Sideways mode** — hold the console sideways, `L`/`R` under your thumbs | **Auto-rotate** — `ZL` lets the screens follow how you hold it |
 | ![Recording a voice note](docs/screenshots/recording.png) | ![Sideways mode while recording](docs/screenshots/sideways.png) | ![Auto-rotate toggled on](docs/screenshots/autorotate.png) |
 
@@ -46,8 +46,7 @@ in `%APPDATA%\Azahar\config\qt-config.ini`) and relaunch.
 ## Run on a physical 3DS
 
 Needs custom firmware (Luma3DS): either the Homebrew Launcher (`.3dsx`) or FBI
-(`.cia`). Put the console on the same 2.4 GHz Wi-Fi network as the phone/PC
-used for sign-in.
+(`.cia`). Connect the console to Wi-Fi for online chat.
 
 ### Option A — 3DSX via 3dslink (fastest iteration)
 
@@ -74,52 +73,54 @@ used for sign-in.
 
 ### Sign in and SD card files
 
-First launch shows the QR code and `http://<3ds-ip>:8080/`. Open it on a
-phone/PC on the same network and paste the `hatch_sess` cookie as in the Azahar
-section. On real hardware `sdmc:/` is the SD card root:
+1. On a trusted computer, sign in to muse.ai. In the browser's developer tools,
+   open site storage for muse.ai and copy only the value of `hatch_sess`.
+   This is a reusable account secret. Keep it out of messages, screenshots and Git.
+2. With the application closed, create a `muse` directory at the SD card root
+   or under Azahar's `sdmc`. Save the raw value in a plain text file.
+   Choose **one** of the following files.
+   - `once.txt` is consumed before connecting. The session stays in memory
+     for retries until exit. This does not revoke the browser session or
+     securely erase the file. A separate `cookie.txt` would persist.
+   - `cookie.txt` keeps the session across launches in plaintext.
+3. Launch Muse. The old QR code and local HTTP server have been removed.
+   Press `X` to reconnect. A rejected web session requires a fresh cookie.
+   After a network interruption the app retries with increasing delays.
+   Connecting and individual network writes can still stall the UI.
+4. Press `Y` to forget credentials, avatar, conversation state and local log.
+   Check for deletion errors. Keep the SD card private. Device identity
+   (`node_id.txt`) and rotation settings are separate from chat history.
 
-- `sd:/muse/cookie.txt` — saved `hatch_sess` cookie (delete to force sign-in again)
-- `sd:/muse/node_id.txt` — persistent gadget node id
-- `sd:/muse/app.log` — diagnostics, rewritten on each launch
-- `sd:/muse/rotation.txt`, `sd:/muse/autorotate.txt` — screen orientation settings
+### Reader, choices and sleep
 
-### Hardware notes
+| Paged reply | Stylus choices |
+| --- | --- |
+| ![Reader on the upper display](docs/screenshots/reader.png) | ![Two tappable answers](docs/screenshots/choices.png) |
 
-- 3DS Wi-Fi is 2.4 GHz only and WPA2 (no 5 GHz-only or WPA3-only networks, no
-  captive portals); on Old 3DS/2DS make sure the wireless switch is on.
-- TLS certificate checks use the console RTC (`osGetTime`), so the system clock
-  must be correct (date and time) or the `muse.ai` / gateway handshake fails
-  with a certificate error.
-- The LAN sign-in page needs the phone/PC and the 3DS on the same subnet; guest
-  networks / AP isolation block it.
-- Logs live on the SD card, not in the emulator folder: read `muse/app.log` from
-  a PC card reader if the console shows an error.
+Tap a Muse reply to pin a larger copy above the conversation. Use Up and Down
+to page, drag below to browse, and press B to close. Rotation keeps your
+place. A new answer leaves the pinned text in view. The history holds up to
+60 bubbles with a 6,000-byte buffer per message. Longer text may be clipped.
 
-### Test checklist on hardware
+Press Right in the reader to start or stop **experimental local speech**.
+Playback uses the console DSP and a synthetic English voice. Numbers and
+non-English text may be skipped. The server still returns text.
+For supported option widgets, tap one of up to four short choices to send
+its label as text. The client does not execute links or remote actions.
 
-- [ ] Boot: crisp UI, Jolly, QR code, no `Wi-Fi failed to start`
-- [ ] `curl http://<3ds-ip>:8080/` from the PC returns the sign-in page
-- [ ] Wrong cookie -> rejected (HTTP 401) and the sign-in screen returns
-- [ ] Real cookie -> status Online; `A` -> software keyboard -> streaming reply
-- [ ] Hold `L`/`R` -> recording UI -> release -> voice note sent, transcript + reply
-- [ ] `SELECT` cycles upright / clockwise / counter-clockwise; `rotation.txt` updates
-- [ ] `ZL` toggles auto-rotate; tilting the console turns the screens; `autorotate.txt` updates
-- [ ] `B` opens the chat picker; picking a side chat replays its history and sends replies into it
-- [ ] "New side chat" -> first message creates the thread and shows up in the picker
-- [ ] `X` reconnects, `Y` forgets the cookie, `START` exits
+After sleep the client tries to restore the same chat for the same account.
+It can recover one interrupted text submission in memory. Check the chat
+before resending with A. Messages are never automatically resent. Changing
+chats or forgetting the account clears the draft.
 
-## Sign in (no BLE, no Muse app needed)
+### Hardware checklist
 
-1. First run shows a QR code and `http://<3ds-ip>:8080/` on the top screen.
-2. Open that URL on a phone/PC on the same Wi-Fi, sign in at muse.ai in a
-   browser, copy the `hatch_sess` cookie value (DevTools -> Application ->
-   Cookies -> https://muse.ai) and paste it into the page.
-3. The console stores the cookie on SD (`sdmc:/muse/cookie.txt`), runs the web
-   chain (`GET /api/session`, `POST /api/hatch/token`), dials
-   `wss://hatch.metaaivm.com/v1/noise` (Noise_XX_25519_AESGCM_SHA256), registers
-   as a gadget (`link.register` on `POST /link-control`) and subscribes to chat
-   events (`POST /chat/subscribe`).
-4. If muse.ai rejects the cookie the console forgets it and reopens sign-in.
+- [ ] Verify startup with no credentials, both file modes and a refused session.
+- [ ] Test main and side chats, new threads, interrupted sends and sleep recovery.
+- [ ] Check B cancels recording, release sends once and the 15-second limit works.
+- [ ] Check long answers, touch targets and rotation in both directions.
+- [ ] Test speech startup, stop, microphone handoff and sustained playback.
+- [ ] Confirm Y removes private files and the next account sees no previous data.
 
 ## Screens
 
@@ -129,8 +130,7 @@ Top screen (light app canvas `#FFFFFF` -> `#F7F7F8`)
   its top edge and "Muse" + a status subtitle such as
   "is responding…" (center), white status pill (Online / Thinking / Listening /
   Connecting / Offline / Sign in) with a coloured dot (right).
-- Sign-in: "Sign in on your phone" heading + 3 short steps on the left, QR code
-  and `host:port` on a white card on the right, privacy footer line.
+- Sign-in instructions explain the SD card files.
 - Home: full-body Jolly (or your Muse avatar) standing on a soft shadow,
   bobbing gently and waving (bouncy with a faint blue halo while Muse is
   thinking or listening), wordmark, "for Nintendo 3DS", a hint line; errors are
@@ -170,7 +170,7 @@ portrait canvas (top 240x400, bottom 240x320) and the citro2d view matrix
 (`C2D_ViewTranslate` + `C2D_ViewRotate`) turns it onto the physical 400x240 /
 320x240 screens 1:1, so text stays pixel-crisp. The portrait layout keeps the
 same header (logo + status pills on one row, "Muse" card underneath), centres
-the sign-in steps above the QR card, gives Jolly more height on the home
+the SD setup instructions, gives Jolly more height on the home
 screen, and widens the chat view to 284 px with narrower bubbles.
 
 #### Auto-rotate (motion sensor)
@@ -218,8 +218,8 @@ send the take to Muse as a voice note. With the screens rotated sideways
   `{"message":"<plain-text voice instruction>","output_modality":"text","session_id":"<active side chat, when in one>","items":[{"type":"file","mime_type":"audio/wav","filename":"voice_note.wav","data_base64":"…"}]}`
   — the same body the ESP32 gadget sends (plus `session_id` when a side chat is open). Audio is 16-bit mono PCM from the
   3DS mic's 16 kHz mode (`MICU_SAMPLE_RATE_16360`, 16364.479 Hz actual), wrapped
-  in a 44-byte RIFF/WAVE header with exact sizes and base64-encoded; bodies
-  over 60 KB are uploaded in 16 KiB body chunks on the same stream as text chat.
+  in a 44-byte RIFF/WAVE header with exact sizes and base64-encoded incrementally in chunks of up to 3,072 input bytes.
+- Press B while holding the shoulder button to discard a take.
 - The transcript arrives as a `message.user` row on `/chat/subscribe`
   (`"<transcript>\n[file:audio/wav …]"`, or `"[Voice note]"` before it is ready)
   and replaces the "Voice note" placeholder bubble; the reply then streams in
@@ -257,7 +257,7 @@ client can browse them and chat in any of them:
 
 ## Controls
 
-- `A` — type a message (software keyboard) / start sign-in when signed out
+- `A` — type a message (software keyboard) / check SD credentials when signed out
   (tapping the input pill on the touch screen does the same)
 - `B` — open the chat picker (side chats); in the picker: `A` opens the
   selected chat, `B` closes, up/down navigates (hold repeats), touch taps a row
@@ -317,7 +317,7 @@ the procedural Jolly is drawn instead.
 
 The last downloaded image is cached on the SD card as `sdmc:/muse/avatar.jpg`
 with its owning VM id and `updated_ms` revision in `sdmc:/muse/avatar.txt`, so
-it appears immediately on the next launch and offline. On each connection the
+it is displayed only after confirming the account on connection. On each connection the
 client asks for the identity again; an unchanged revision skips the image
 download, a changed one replaces the cache, and a different VM id drops the
 old avatar. The identity is also re-checked every 10 minutes while online.
@@ -327,8 +327,6 @@ from the same Jolly design: a cream furry hood with a rounded face, glossy bead
 eyes, rosy cheeks, a tiny smile and arms hanging down the sides to the base,
 on the dark app tile. The `banner.png` strip shown by the 3DS home menu still
 uses the earlier dark-blue orb styling.
-The LAN sign-in page (`source/signin_server.c`) mirrors the light theme: `#FAFAFA`
-canvas, white rounded cards with soft shadows, `#0064D4` button, `#0E0F11` text.
 
 ## Layout
 
@@ -336,9 +334,9 @@ canvas, white rounded cards with soft shadows, `#0064D4` button, `#0E0F11` text.
 include/  net.h tls.h http.h ws.h muse_link.h signin_server.h platform.h
           ui.h avatar.h ui_atlas.h (generated by tools/make-font.py)
           ui_logo.h (generated by tools/make-logo.py) voice.h motion.h
-source/   net.c tls.c http.c ws.c muse_link.cpp signin_server.c main.c
+source/   net.c tls.c http.c ws.c muse_link.cpp speech.c main.c
           sys_platform.c ui.c avatar.c voice.c motion.c
-third_party/ mbedtls cjson qrcode noise_core stb
+third_party/ mbedtls cjson noise_core stb speech
 resources/ icon.png banner.png banner.wav muse-logo.svg (official Muse mark)
 tools/    make-font.py  (glyph atlas -> include/ui_atlas.h)
           make-logo.py  (Muse squiggle mark -> include/ui_logo.h)
@@ -354,7 +352,8 @@ docs/     screenshots/  (README hero + feature shots)
 software framebuffer, so layout and branding can be iterated in seconds:
 
 ```
-python -m pip install pillow ziglang
+python -m pip install pillow ziglang==0.15.2
+python tests/run.py .
 bash tools/ui_preview/build.sh            # all scenarios
 bash tools/ui_preview/build.sh chat       # one scenario
 ```
@@ -363,7 +362,7 @@ Frames are written to `tools/ui_preview/out/*.png` (top screen above bottom
 screen). `python tools/make-screenshots.py` then composes the README images in
 `docs/screenshots/` (console mockups, shadows, hero banner) from those frames.
 Scenarios: `signin`, `home`, `thinking`, `chat`, `recording`, `voice`,
-`offline`, `autorotate`, `side_chat`, `picker`, `new_side`, plus rotated
+`reader`, `choices`, `offline`, `autorotate`, `side_chat`, `picker`, `new_side`, plus rotated
 variants `*_cw` and `*_ccw`. Each rotated scenario also gets a
 `*_held.png` showing the screens as the player sees them while holding the
 console sideways (both panels upright, side by side). The preview stub mirrors
@@ -389,8 +388,14 @@ citro2d's view matrix (`C2D_ViewReset` / `C2D_ViewTranslate` /
   fully between its header and footer bars. The host preview ignores z, so this
   only shows up in the emulator.
 
-Status: app builds and boots with the citro2d UI, LAN sign-in page works, invalid
-cookie is rejected with HTTP 401 and the app returns to the sign-in screen. The
-authenticated gateway/Noise/chat path has been exercised live on Azahar: main
-chat streaming, voice notes, chat scrolling, side-chat listing/switching with
-history replay, and creating a new side chat from its first message.
+## Verification and licensing
+
+Pushes and pull requests run offline protocol, rendering, input and speech
+checks plus a clean devkitARM build. Manually running the workflow also
+requests CIA packaging. Host checks use synthetic events and a software
+renderer. Live account, DSP, memory pressure and physical controls still
+need device testing for this version.
+
+Original project code is available under the [MIT license](LICENSE).
+[Dependencies](THIRD_PARTY.md), external artwork, branding and trademarks
+retain their respective terms.
