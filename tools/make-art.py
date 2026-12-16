@@ -3,8 +3,8 @@
 
 The icon shows Jolly, Muse's default mascot: a cream, furry yeti-like creature
 whose domed hood frames a smooth rounded face with glossy bead eyes, rosy
-cheeks and a tiny smile, with stubby fur arms resting at the sides of its
-flared skirt.  It is drawn on the same dark tile the app uses.
+cheeks and a tiny smile, with fur arms hanging down the sides of its flared
+skirt to the base.  It is drawn on the same dark tile the app uses.
 Colours follow the official Jolly renders and source/ui.c (COL_JOLLY_*):
     fur        #F3E8D6   fur shadow #DFCCAF   deep shade #D2BE9F
     face       #F9EBDB   face light #FEF6ED   face shade #F3DFC9
@@ -156,8 +156,9 @@ def _superellipse(cx, cy, a, b, n=2.7, steps=128):
     return pts
 
 
-def jolly_silhouette(cx, top, h, flare=0.88, round_bot=0.19, grow=0.0):
-    """Jolly's bell-shaped furry cloak: a domed hood flaring to a rounded skirt."""
+def jolly_silhouette(cx, top, h, flare=0.87, round_bot=0.19, grow=0.0):
+    """Jolly's bell-shaped furry cloak: domed hood, skirt flaring into arms
+    that hang down the sides to the base."""
     R = 0.385 * h + grow
     dcy = top + R
     bottom = top + h + grow * 0.4
@@ -194,16 +195,19 @@ def jolly_silhouette(cx, top, h, flare=0.88, round_bot=0.19, grow=0.0):
         th = (math.pi / 2) * i / 20
         right.append((ccx + cr * math.cos(th), ccy + cr * math.sin(th)))
 
-    # little fur arms: rounded bumps on the lower outer sides of the skirt
-    y_arm = top + 0.775 * h
-    arm_half = 0.125 * h
-    arm_bulge = 0.042 * h
+    # arms: from the shoulders (~0.56h) the outer edge swells gently outward
+    # and the arms hang down along the sides all the way to the base
+    arm_start = top + 0.56 * h
+    arm_ramp = 0.30 * h
+    arm_bulge = 0.045 * h
 
     def arm_bump(y):
-        u = (y - y_arm) / arm_half
-        if abs(u) >= 1.0:
+        u = (y - arm_start) / arm_ramp
+        if u <= 0.0:
             return 0.0
-        return arm_bulge * (1.0 - u * u) ** 2
+        if u >= 1.0:
+            return arm_bulge
+        return arm_bulge * (u * u * (3.0 - 2.0 * u))
 
     right = [(x + arm_bump(y), y) for (x, y) in right]
     pts += right
@@ -219,12 +223,20 @@ def jolly_silhouette(cx, top, h, flare=0.88, round_bot=0.19, grow=0.0):
 
 
 def draw_jolly(img, S):
-    """Draw Jolly (hooded head + bust) centred on the S x S tile."""
+    """Draw Jolly (hooded head + hanging arms) centred on the S x S tile."""
     cx = S * 0.50
     h = S * 0.775          # full figure height
     top = S * 0.115
     bottom = top + h
-    flare = 0.88
+    flare = 0.87
+
+    def blur(m, radius):
+        return m.filter(ImageFilter.GaussianBlur(radius))
+
+    # ---- soft contact shadow under the figure (grounds it on the tile) ----
+    m = Image.new("L", (S, S), 0)
+    _disc(ImageDraw.Draw(m), cx, bottom - 0.010 * h, 0.50 * h, 0.048 * h, 165)
+    img = _tint(img, (0, 0, 0), blur(m, S * 0.018))
 
     # ---- silhouette: soft fur-shadow outline, then cream fur ----
     sil = jolly_silhouette(cx, top, h, flare)
@@ -240,68 +252,92 @@ def draw_jolly(img, S):
     def clipped(m):
         return Image.composite(m, Image.new("L", (S, S), 0), mask)
 
-    def blur(m, radius):
-        return m.filter(ImageFilter.GaussianBlur(radius))
-
-    # ---- hood fur volume shading ----
-    # top light on the dome (upper-left)
+    # ---- hood fur volume shading (key light from upper-left) ----
+    # soft top light on the dome
     m = Image.new("L", (S, S), 0)
-    _disc(ImageDraw.Draw(m), cx - 0.07 * h, top + 0.19 * h, 0.26 * h, 0.15 * h, 200)
+    _disc(ImageDraw.Draw(m), cx - 0.07 * h, top + 0.19 * h, 0.26 * h, 0.15 * h, 225)
     img = _tint(img, JOLLY_FUR_HI, clipped(blur(m, S * 0.020)))
+
+    # right-side core shadow on the hood, balancing the top-left light
+    m = Image.new("L", (S, S), 0)
+    _disc(ImageDraw.Draw(m), cx + 0.335 * h, top + 0.34 * h, 0.095 * h, 0.24 * h, 150)
+    img = _tint(img, JOLLY_FUR_SH, clipped(blur(m, S * 0.030)), opacity=150)
 
     # vertical falloff toward the skirt bottom
     m = Image.new("L", (S, S), 0)
     dm = ImageDraw.Draw(m)
-    y_start = top + h * 0.42
+    y_start = top + h * 0.40
     for y in range(int(y_start), S):
         t = max(0.0, (y - y_start) / max(1.0, (bottom + grow - y_start)))
-        dm.line([(0, y), (S, y)], fill=int(170 * (t ** 1.8)))
-    img = _tint(img, JOLLY_FUR_DEEP, clipped(blur(m, S * 0.010)))
+        dm.line([(0, y), (S, y)], fill=int(205 * (t ** 1.7)))
+    img = _tint(img, JOLLY_FUR_DEEP, clipped(blur(m, S * 0.010)), opacity=235)
 
     # face geometry (rounded hood window)
     fcy = top + 0.322 * h
     fa, fb = 0.272 * h, 0.197 * h
     rim = 0.017 * h
 
-    # soft chin shadow cast on the fur under the face
-    m = Image.new("L", (S, S), 0)
-    ImageDraw.Draw(m).polygon(_superellipse(cx, fcy + 0.020 * h, fa + 0.012 * h, fb + 0.010 * h), fill=210)
-    img = _tint(img, JOLLY_FUR_SH, clipped(blur(m, S * 0.012)), opacity=170)
-
-    # side shading low on the skirt
+    # ambient occlusion in the fur right around the recessed face window
     m = Image.new("L", (S, S), 0)
     dm = ImageDraw.Draw(m)
-    _disc(dm, cx - 0.43 * h, top + 0.80 * h, 0.085 * h, 0.15 * h, 150)
-    _disc(dm, cx + 0.43 * h, top + 0.80 * h, 0.085 * h, 0.15 * h, 150)
-    img = _tint(img, JOLLY_FUR_SH, clipped(blur(m, S * 0.022)), opacity=150)
+    dm.polygon(_superellipse(cx, fcy + rim * 0.30, fa + rim * 2.6, fb + rim * 2.6), fill=255)
+    dm.polygon(_superellipse(cx, fcy + rim * 0.25, fa + rim, fb + rim), fill=0)
+    img = _tint(img, JOLLY_FUR_DEEP, clipped(blur(m, S * 0.010)), opacity=135)
 
-    # ---- arms: crease between arm nub and belly + soft light on each nub ----
-    y_arm = top + 0.775 * h
+    # soft chin shadow cast on the fur under the face
+    m = Image.new("L", (S, S), 0)
+    ImageDraw.Draw(m).polygon(_superellipse(cx, fcy + 0.030 * h, fa + 0.018 * h, fb + 0.016 * h), fill=230)
+    img = _tint(img, JOLLY_FUR_SH, clipped(blur(m, S * 0.015)), opacity=200)
+
+    # ---- hanging arms: belly shadow, long crease from armpit to base, nub light ----
+    arm_start = top + 0.565 * h
     for side in (-1, 1):
-        # soft shadow on the belly just inside the crease
+        # soft shadow on the belly just inside the crease (tall, follows the arm)
         m = Image.new("L", (S, S), 0)
-        _disc(ImageDraw.Draw(m), cx + side * 0.295 * h, y_arm + 0.02 * h, 0.045 * h, 0.105 * h, 120)
-        img = _tint(img, JOLLY_FUR_SH, clipped(blur(m, S * 0.018)), opacity=130)
+        dm = ImageDraw.Draw(m)
+        for k in range(12):
+            t = k / 11.0
+            px = cx + side * (0.262 + 0.050 * t) * h
+            py = top + (0.600 + 0.330 * t) * h
+            _disc(dm, px, py, (0.030 + 0.006 * t) * h, 0.042 * h, 115)
+        img = _tint(img, JOLLY_FUR_SH, clipped(blur(m, S * 0.018)), opacity=165)
 
-        # crease line: from the shoulder down along the inner edge of the arm
+        # crease line: from the armpit down the side all the way to the base
         m = Image.new("L", (S, S), 0)
         dm = ImageDraw.Draw(m)
         prev = None
-        for k in range(15):
-            t = k / 14.0
-            px = cx + side * (0.283 + 0.072 * (t ** 0.75)) * h
-            py = top + (0.640 + 0.215 * t) * h
+        for k in range(21):
+            t = k / 20.0
+            px = cx + side * (0.270 + 0.060 * (t ** 0.85)) * h
+            py = top + (0.575 + 0.375 * t) * h
             if prev is not None:
-                w = max(2.0, 0.022 * h * (1.0 - 0.55 * t))
-                dm.line([prev, (px, py)], fill=165, width=int(round(w)))
-            _disc(dm, px, py, 0.011 * h, 0.011 * h, 165)
+                w = max(2.0, 0.024 * h * (1.0 - 0.50 * t))
+                dm.line([prev, (px, py)], fill=185, width=int(round(w)))
+            _disc(dm, px, py, 0.012 * h, 0.012 * h, 185)
             prev = (px, py)
-        img = _tint(img, JOLLY_FUR_SH, clipped(blur(m, S * 0.007)), opacity=190)
+        # armpit dimple where the arm meets the shoulder
+        _disc(dm, cx + side * 0.266 * h, arm_start + 0.004 * h, 0.020 * h, 0.020 * h, 215)
+        img = _tint(img, JOLLY_FUR_DEEP, clipped(blur(m, S * 0.007)), opacity=200)
 
-        # soft highlight on the arm nub
+        # soft vertical highlight down the middle of the hanging arm
         m = Image.new("L", (S, S), 0)
-        _disc(ImageDraw.Draw(m), cx + side * 0.390 * h, y_arm - 0.015 * h, 0.032 * h, 0.070 * h, 150)
-        img = _tint(img, JOLLY_FUR_HI, clipped(blur(m, S * 0.016)), opacity=170)
+        dm = ImageDraw.Draw(m)
+        for k in range(9):
+            t = k / 8.0
+            px = cx + side * (0.355 + 0.042 * t) * h
+            py = top + (0.655 + 0.235 * t) * h
+            _disc(dm, px, py, 0.027 * h, 0.040 * h, 150)
+        img = _tint(img, JOLLY_FUR_HI, clipped(blur(m, S * 0.016)), opacity=175)
+
+        # slightly darker outer edge of the arm (rounds the arm off)
+        m = Image.new("L", (S, S), 0)
+        dm = ImageDraw.Draw(m)
+        for k in range(8):
+            t = k / 7.0
+            px = cx + side * (0.420 + 0.036 * t) * h
+            py = top + (0.680 + 0.200 * t) * h
+            _disc(dm, px, py, 0.024 * h, 0.040 * h, 130)
+        img = _tint(img, JOLLY_FUR_SH, clipped(blur(m, S * 0.016)), opacity=150)
 
     # ---- face: hood rim shadow, then smooth warm face ----
     d = ImageDraw.Draw(img)
@@ -314,18 +350,25 @@ def draw_jolly(img, S):
     def fclipped(m):
         return Image.composite(m, Image.new("L", (S, S), 0), fmask)
 
+    # shadow cast by the hood rim along the top edge of the face
+    m = Image.new("L", (S, S), 0)
+    dm = ImageDraw.Draw(m)
+    dm.polygon(_superellipse(cx, fcy - 0.045 * h, fa * 1.02, fb * 1.02), fill=225)
+    dm.polygon(_superellipse(cx, fcy + 0.014 * h, fa * 0.97, fb * 0.97), fill=0)
+    img = _tint(img, JOLLY_RIM, fclipped(blur(m, S * 0.012)), opacity=180)
+
     # soft light top-left, warm shade along the lower edge
     m = Image.new("L", (S, S), 0)
-    _disc(ImageDraw.Draw(m), cx - 0.05 * h, fcy - fb * 0.42, fa * 0.78, fb * 0.50, 210)
+    _disc(ImageDraw.Draw(m), cx - 0.05 * h, fcy - fb * 0.36, fa * 0.78, fb * 0.50, 215)
     img = _tint(img, JOLLY_FACE_HI, fclipped(blur(m, S * 0.018)))
 
     m = Image.new("L", (S, S), 0)
     dm = ImageDraw.Draw(m)
-    y0 = fcy + fb * 0.25
+    y0 = fcy + fb * 0.20
     for y in range(int(y0), int(fcy + fb) + 2):
-        t = max(0.0, (y - y0) / max(1.0, fb * 0.75))
-        dm.line([(0, y), (S, y)], fill=int(190 * t))
-    img = _tint(img, JOLLY_FACE_SH, fclipped(blur(m, S * 0.008)), opacity=160)
+        t = max(0.0, (y - y0) / max(1.0, fb * 0.80))
+        dm.line([(0, y), (S, y)], fill=int(200 * t))
+    img = _tint(img, JOLLY_FACE_SH, fclipped(blur(m, S * 0.008)), opacity=180)
 
     # rosy cheeks: soft pink blush discs
     for side in (-1, 1):
@@ -359,12 +402,8 @@ def draw_jolly(img, S):
     return img
 
 
-def make_icon():
-    # Drawn at 384 and downsampled to 48: bannertool rejects anything that is
-    # not exactly 48x48, and supersampling keeps Jolly's edges clean.
-    S = 384
-    OUT_S = 48
-
+def render_icon(S=384, out_size=48):
+    """Render the Jolly icon on its dark rounded tile at S x S, then downsample."""
     img = vgrad((S, S), BG_TOP, BG_BOT)
     # decorative corner glows, same as the top screen
     img = add_glow(img, S * 0.88, S * 0.10, S * 0.55, ACCENT, 34)
@@ -375,7 +414,13 @@ def make_icon():
 
     # rounded silhouette so the icon sits nicely in the home menu's slot
     img.putalpha(rounded_mask((S, S), int(S * 0.22)))
-    img = img.resize((OUT_S, OUT_S), Image.LANCZOS)
+    return img.resize((out_size, out_size), Image.LANCZOS)
+
+
+def make_icon():
+    # Drawn at 384 and downsampled to 48: bannertool rejects anything that is
+    # not exactly 48x48, and supersampling keeps Jolly's edges clean.
+    img = render_icon(384, 48)
     img.save(os.path.join(OUT, "icon.png"))
     print("wrote resources/icon.png  %dx%d" % img.size)
 

@@ -300,9 +300,9 @@ rim `#E9DAC4`, face `#F8E8DC`, cheeks `#F2B3AD`, eyes `#1C1614`.
 
 `resources/icon.png` (the home-menu / Azahar icon) is drawn by `tools/make-art.py`
 from the same Jolly design: a cream furry hood with a rounded face, glossy bead
-eyes, rosy cheeks, a tiny smile and stubby arms, on the dark app tile. The
-`banner.png` strip shown by the 3DS home menu still uses the earlier dark-blue
-orb styling.
+eyes, rosy cheeks, a tiny smile and arms hanging down the sides to the base,
+on the dark app tile. The `banner.png` strip shown by the 3DS home menu still
+uses the earlier dark-blue orb styling.
 The LAN sign-in page (`source/signin_server.c`) mirrors the light theme: `#FAFAFA`
 canvas, white rounded cards with soft shadows, `#0064D4` button, `#0E0F11` text.
 
