@@ -33,3 +33,11 @@ is vendored in third_party/speech (upstream Git blob da925bf0ea54e29a01953097857
 trailing whitespace removed). See the embedded public domain dedication and
 license notices, including credit to SoLoud and rsynth. The application supplies
 its own bounded allocator in source/speech.c.
+
+## Companion QR decoder
+
+The offline LAN page uses [jsQR 1.4.0](https://github.com/cozmo/jsQR)
+under [Apache-2.0](third_party/jsqr/LICENSE). The browser bundle is from
+npm package jsqr@1.4.0, with trailing whitespace removed. It runs locally.
+The Python helper uses separately installed cryptography, optional OpenCV
+and, for Bluetooth pairing only, the Linux Muse Gadget SDK.
