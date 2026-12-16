@@ -48,12 +48,13 @@ using namespace musegadgets::noise::core;
 #define SCRATCH_CAP (96 * 1024)
 #define MAX_STREAMS 12
 
-enum { SK_NONE = 0, SK_CTRL, SK_SUB, SK_CHAT, SK_LIST, SK_HIST };
+enum { SK_NONE = 0, SK_CTRL, SK_SUB, SK_CHAT, SK_LIST, SK_HIST, SK_AVATAR_ID, SK_AVATAR_IMG };
 
 struct Stream {
     int64_t id = 0;
     int kind = SK_NONE;
     int status = 0;
+    bool overflow = false;      // avatar image exceeded its size cap
     std::vector<uint8_t> buf;   // ctrl: u32-LE framed JSON; sub/chat: NDJSON; list/hist: full JSON body
 };
 
@@ -96,6 +97,13 @@ struct Link {
     bool chat_is_side = false;
     bool chat_pending_new = false; // new side chat not created on the server yet
     int want_history_limit = 0;    // fetch history once the next subscribe is accepted
+
+    // --- current Muse avatar (Gadget API) ---
+    int64_t avatar_id_stream = 0;
+    int64_t avatar_img_stream = 0;
+    int64_t avatar_updated_ms = 0;  // revision of the avatar we already have
+    int64_t avatar_pending_ms = 0;  // revision of the image being downloaded
+    bool avatar_have = false;
 
     Stream streams[MAX_STREAMS];
 
@@ -396,6 +404,7 @@ static Stream *alloc_stream(Link *l, int64_t id, int kind)
             s.id = id;
             s.kind = kind;
             s.status = 0;
+            s.overflow = false;
             s.buf.clear();
             return &s;
         }
@@ -432,9 +441,9 @@ static bool flush_outbound(Link *l)
     return true;
 }
 
-static int64_t open_stream(Link *l, int kind, const char *verb, const char *path,
-                           const HeaderView *hdrs, size_t nh, const char *body,
-                           size_t body_len, bool end_body)
+static int64_t open_stream_svc(Link *l, int kind, ServiceType svc, const char *verb,
+                               const char *path, const HeaderView *hdrs, size_t nh,
+                               const char *body, size_t body_len, bool end_body)
 {
     int64_t id = l->next_stream_id++;
     if (!alloc_stream(l, id, kind)) {
@@ -448,7 +457,7 @@ static int64_t open_stream(Link *l, int kind, const char *verb, const char *path
     req.body = ConstByteSpan(reinterpret_cast<const uint8_t *>(body), body ? body_len : 0);
     req.end_body = end_body;
     StatusWithSize r = l->session->StartOutboundApplicationRequest(
-        ServiceType::Daemon, id, req, ByteSpan(l->svcScratch.data(), l->svcScratch.size()),
+        svc, id, req, ByteSpan(l->svcScratch.data(), l->svcScratch.size()),
         ByteSpan(l->envScratch.data(), l->envScratch.size()));
     if (!r.ok()) {
         cb_log("%s %s encode failed: %s", verb, path, r.status().str());
@@ -460,6 +469,13 @@ static int64_t open_stream(Link *l, int kind, const char *verb, const char *path
         return 0;
     }
     return id;
+}
+
+static int64_t open_stream(Link *l, int kind, const char *verb, const char *path,
+                           const HeaderView *hdrs, size_t nh, const char *body,
+                           size_t body_len, bool end_body)
+{
+    return open_stream_svc(l, kind, ServiceType::Daemon, verb, path, hdrs, nh, body, body_len, end_body);
 }
 
 static bool send_body_chunk(Link *l, int64_t id, const uint8_t *data, size_t len, bool end_body)
@@ -845,6 +861,13 @@ static void stream_feed(Link *l, Stream *s, const uint8_t *data, size_t len)
 {
     if (!s || len == 0)
         return;
+    if (s->kind == SK_AVATAR_IMG && s->buf.size() + len > 512 * 1024) {
+        if (!s->overflow)
+            cb_log("avatar: image exceeds 512 KiB, dropped");
+        s->overflow = true;
+        s->buf.clear();
+        return;
+    }
     s->buf.insert(s->buf.end(), data, data + len);
     if (s->kind == SK_CTRL)
         drain_ctrl(l, s);
@@ -997,6 +1020,110 @@ static void parse_history(Link *l, const std::vector<uint8_t> &buf)
         g_cb.on_history_end((int)msgs.size());
 }
 
+// ---------------------------------------------------------------------------
+// current Muse avatar (VM Gadget API)
+// ---------------------------------------------------------------------------
+
+static bool avatar_url_ok(const char *url)
+{
+    static const char prefix[] = "/api/gadget/identity/avatar?";
+    if (!url || strncmp(url, prefix, sizeof(prefix) - 1) != 0)
+        return false;
+    size_t n = strlen(url);
+    if (n >= 480)
+        return false;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)url[i];
+        if (c <= ' ' || c >= 0x7f || c == '"' || c == '\\')
+            return false;
+    }
+    return true;
+}
+
+static void avatar_request_image(Link *l, const cJSON *avatar, const cJSON *image,
+                                 int64_t updated_ms)
+{
+    const char *url = jstr(image, "light");
+    if (!url || !url[0])
+        url = jstr(image, "dark");
+    if (!avatar_url_ok(url)) {
+        cb_log("avatar: identity has no usable image URL");
+        return;
+    }
+    if (l->avatar_have && updated_ms > 0 && updated_ms == l->avatar_updated_ms) {
+        cb_log("avatar unchanged (revision %lld)", (long long)updated_ms);
+        return;
+    }
+    char path[512];
+    size_t n = strlen(url);
+    if (n >= sizeof(path))
+        return;
+    memcpy(path, url, n + 1);
+    // Prefer the smallest 256+ px JPEG rendition when the identity lists one.
+    const cJSON *rend = cJSON_GetObjectItemCaseSensitive(avatar, "still_renditions");
+    const cJSON *sizes = cJSON_GetObjectItemCaseSensitive(rend, "sizes");
+    const cJSON *formats = cJSON_GetObjectItemCaseSensitive(rend, "formats");
+    bool has_jpeg = false;
+    if (cJSON_IsArray(formats)) {
+        const cJSON *f;
+        cJSON_ArrayForEach(f, formats) {
+            if (cJSON_IsString(f) && strcmp(f->valuestring, "jpeg") == 0)
+                has_jpeg = true;
+        }
+    }
+    unsigned best = 0;
+    if (cJSON_IsArray(sizes)) {
+        unsigned over = 0, largest = 0;
+        const cJSON *sz;
+        cJSON_ArrayForEach(sz, sizes) {
+            if (!cJSON_IsNumber(sz))
+                continue;
+            int v = sz->valueint;
+            if (v < 16 || v > 2048)
+                continue;
+            if ((unsigned)v > largest)
+                largest = (unsigned)v;
+            if ((unsigned)v >= 256 && (!over || (unsigned)v < over))
+                over = (unsigned)v;
+        }
+        best = over ? over : largest;
+    }
+    if (has_jpeg && best) {
+        char q[32];
+        int qn = snprintf(q, sizeof(q), "&size=%u&format=jpeg", best);
+        if (qn > 0 && n + (size_t)qn < sizeof(path))
+            memcpy(path + n, q, (size_t)qn + 1);
+    }
+    l->avatar_pending_ms = updated_ms;
+    l->avatar_img_stream = open_stream_svc(l, SK_AVATAR_IMG, ServiceType::Gadget, "GET",
+                                           path, nullptr, 0, NULL, 0, true);
+    cb_log("avatar: fetching %s image, stream %lld", best ? "jpeg" : "still",
+           (long long)l->avatar_img_stream);
+}
+
+static void handle_avatar_identity(Link *l, const std::vector<uint8_t> &buf)
+{
+    cJSON *root = cJSON_ParseWithLength(buf.empty() ? "" : (const char *)buf.data(), buf.size());
+    if (!root) {
+        cb_log("avatar: identity JSON parse failed");
+        return;
+    }
+    const cJSON *ok = cJSON_GetObjectItemCaseSensitive(root, "ok");
+    const cJSON *result = cJSON_GetObjectItemCaseSensitive(root, "result");
+    const cJSON *avatar = cJSON_GetObjectItemCaseSensitive(result, "avatar");
+    const cJSON *image = cJSON_GetObjectItemCaseSensitive(avatar, "image");
+    const cJSON *updated = cJSON_GetObjectItemCaseSensitive(result, "updated_ms");
+    int64_t updated_ms = 0;
+    if (cJSON_IsNumber(updated) && updated->valuedouble >= 0 &&
+        updated->valuedouble < 9007199254740992.0)
+        updated_ms = (int64_t)updated->valuedouble;
+    if (cJSON_IsTrue(ok) && cJSON_IsObject(avatar) && cJSON_IsObject(image))
+        avatar_request_image(l, avatar, image, updated_ms);
+    else
+        cb_log("avatar: identity has no avatar image");
+    cJSON_Delete(root);
+}
+
 // Called once a stream's body has ended (or was reset), before its slot is
 // freed: list/history bodies are parsed here, chat acks are flushed.
 static void finish_stream(Link *l, Stream *s)
@@ -1029,6 +1156,30 @@ static void finish_stream(Link *l, Stream *s)
         if (!s->buf.empty())
             handle_chat_ack(l, (const char *)s->buf.data(), s->buf.size());
         s->buf.clear();
+    } else if (s->kind == SK_AVATAR_ID) {
+        if (l->avatar_id_stream == s->id)
+            l->avatar_id_stream = 0;
+        if (s->status >= 200 && s->status < 300) {
+            handle_avatar_identity(l, s->buf);
+        } else if (s->status) {
+            cb_log("avatar: identity -> HTTP %d", s->status);
+        }
+    } else if (s->kind == SK_AVATAR_IMG) {
+        if (l->avatar_img_stream == s->id)
+            l->avatar_img_stream = 0;
+        bool jpeg = s->status >= 200 && s->status < 300 && !s->overflow &&
+                    s->buf.size() > 4 && s->buf[0] == 0xFF && s->buf[1] == 0xD8;
+        if (jpeg) {
+            l->avatar_updated_ms = l->avatar_pending_ms;
+            l->avatar_have = true;
+            cb_log("avatar: image %u bytes (revision %lld)", (unsigned)s->buf.size(),
+                   (long long)l->avatar_updated_ms);
+            if (g_cb.on_avatar)
+                g_cb.on_avatar(s->buf.data(), s->buf.size(), l->avatar_updated_ms);
+        } else {
+            cb_log("avatar: image -> HTTP %d, %u bytes (not a JPEG)",
+                   s->status, (unsigned)s->buf.size());
+        }
     }
 }
 
@@ -1132,6 +1283,33 @@ extern "C" void muse_link_set_callbacks(const muse_callbacks_t *cbs)
         g_cb = *cbs;
     else
         memset(&g_cb, 0, sizeof(g_cb));
+}
+
+extern "C" int muse_fetch_avatar(void)
+{
+    Link *l = g_link;
+    if (!l || !l->connected || !l->session)
+        return -1;
+    int64_t id = open_stream_svc(l, SK_AVATAR_ID, ServiceType::Gadget, "GET",
+                                 "/api/gadget/identity", nullptr, 0, NULL, 0, true);
+    if (!id)
+        return -1;
+    l->avatar_id_stream = id;
+    return 0;
+}
+
+extern "C" void muse_avatar_set_revision(int64_t updated_ms)
+{
+    Link *l = g_link;
+    if (!l)
+        return;
+    l->avatar_updated_ms = updated_ms > 0 ? updated_ms : 0;
+    l->avatar_have = updated_ms > 0;
+}
+
+extern "C" const char *muse_vm_id(void)
+{
+    return g_link ? g_link->vm_id : "";
 }
 
 extern "C" int muse_is_connected(void)

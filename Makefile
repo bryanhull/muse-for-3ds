@@ -20,7 +20,7 @@ SOURCES		:=	source third_party/cjson third_party/qrcode/src third_party/mbedtls/
 			third_party/noise_core/src
 DATA		:=	data
 INCLUDES	:=	include third_party/cjson third_party/qrcode/src third_party/mbedtls/include \
-			third_party/noise_core/include
+			third_party/noise_core/include third_party/stb
 GRAPHICS	:=	gfx
 GFXBUILD	:=	$(BUILD)
 #ROMFS		:=	romfs

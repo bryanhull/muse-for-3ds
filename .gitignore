@@ -13,6 +13,7 @@ tools/bin/
 tools/ui_preview/.zig-cache/
 tools/ui_preview/.zig-global/
 tools/ui_preview/out/
+tools/ui_preview/avatar_rgba.bin
 tools/ui_preview/preview.exe
 tools/ui_preview/preview.pdb
 

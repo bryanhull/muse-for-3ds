@@ -102,16 +102,27 @@ void C2D_Fini(void) {}
 int C3D_TexInit(C3D_Tex *tex, int w, int h, GPU_TEXCOLOR fmt)
 {
     tex->w = w; tex->h = h; tex->fmt = (int)fmt;
-    tex->data = calloc((size_t)w * (size_t)h * 2, 1);
+    size_t bpp = (fmt == GPU_RGBA8) ? 4 : 2;
+    tex->data = calloc((size_t)w * (size_t)h * bpp, 1);
     tex->linear = NULL;
     return tex->data != NULL;
 }
 
 void C3D_TexUpload(C3D_Tex *tex, const void *data)
 {
-    // Keep the linear atlas for sampling; the in-place swizzle ui.c performs on
-    // tex->data is a no-op for the software rasteriser.
-    tex->linear = data;
+    // Keep our own linear copy for sampling; the in-place swizzle ui.c performs
+    // on tex->data is a no-op for the software rasteriser. The copy outlives the
+    // caller's buffer (avatar textures are built in temporary heap buffers).
+    size_t bpp = (tex->fmt == GPU_RGBA8) ? 4 : 2;
+    size_t bytes = (size_t)tex->w * (size_t)tex->h * bpp;
+    free((void *)tex->linear);
+    void *copy = malloc(bytes);
+    if (copy) {
+        memcpy(copy, data, bytes);
+        tex->linear = copy;
+    } else {
+        tex->linear = NULL;
+    }
 }
 
 void C3D_TexFlush(C3D_Tex *tex) { (void)tex; }
@@ -121,6 +132,7 @@ void C3D_TexSetWrap(C3D_Tex *tex, GPU_TEXWRAP s, GPU_TEXWRAP t) { (void)tex; (vo
 void C3D_TexDelete(C3D_Tex *tex)
 {
     free(tex->data);
+    free((void *)tex->linear);
     tex->data = NULL;
     tex->linear = NULL;
 }
@@ -158,29 +170,53 @@ void C2D_PlainImageTint(C2D_ImageTint *tint, u32 color, float alpha)
     }
 }
 
-static void sample_atlas(const C3D_Tex *tex, float u, float v, float *l, float *a)
+// Bilinear sample of an LA8 (luminance + alpha) or RGBA8 texture. Returns
+// straight-alpha colour; the interpolation itself is premultiplied so
+// transparent texels do not bleed into edges.
+static void sample_tex(const C3D_Tex *tex, float u, float v,
+                       float *r, float *g, float *b, float *a)
 {
     // tex3ds/citro2d v coordinates are bottom-up (v = 0 is the last row)
     int tw = tex->w, th = tex->h;
     const u8 *data = (const u8 *)(tex->linear ? tex->linear : tex->data);
+    int bpp = (tex->fmt == GPU_RGBA8) ? 4 : 2;
     float fx = u * (float)tw - 0.5f;
     float fy = (1.0f - v) * (float)th - 0.5f;
     int x0 = (int)floorf(fx), y0 = (int)floorf(fy);
     float tx = fx - (float)x0, ty = fy - (float)y0;
-    float out_l = 0, out_a = 0;
+    float ar = 0, ag = 0, ab = 0, aa = 0;
     for (int dy = 0; dy < 2; dy++) {
         for (int dx = 0; dx < 2; dx++) {
             int sx = x0 + dx, sy = y0 + dy;
             float wgt = (dx ? tx : 1.0f - tx) * (dy ? ty : 1.0f - ty);
             if (sx < 0 || sy < 0 || sx >= tw || sy >= th)
                 continue;
-            const u8 *p = data + ((size_t)sy * tw + sx) * 2;
-            out_l += (float)p[0] * wgt;
-            out_a += (float)p[1] * wgt;
+            const u8 *p = data + ((size_t)sy * tw + sx) * (size_t)bpp;
+            float pr, pg, pb, pa;
+            if (bpp == 4) {
+                pr = (float)p[0] / 255.0f;
+                pg = (float)p[1] / 255.0f;
+                pb = (float)p[2] / 255.0f;
+                pa = (float)p[3] / 255.0f;
+            } else {
+                pr = pg = pb = (float)p[0] / 255.0f;
+                pa = (float)p[1] / 255.0f;
+            }
+            ar += pr * pa * wgt;
+            ag += pg * pa * wgt;
+            ab += pb * pa * wgt;
+            aa += pa * wgt;
         }
     }
-    *l = out_l / 255.0f;
-    *a = out_a / 255.0f;
+    if (aa > 0.0001f) {
+        *r = ar / aa;
+        *g = ag / aa;
+        *b = ab / aa;
+        *a = aa;
+    } else {
+        *r = *g = *b = 0.0f;
+        *a = 0.0f;
+    }
 }
 
 void C2D_DrawImageAt(C2D_Image img, float x, float y, float z, const C2D_ImageTint *tint,
@@ -242,9 +278,9 @@ void C2D_DrawImageAt(C2D_Image img, float x, float y, float z, const C2D_ImageTi
                     + (cu[2] * (1.0f - fu) + cu[3] * fu) * fv;
             float v = (cv[0] * (1.0f - fu) + cv[1] * fu) * (1.0f - fv)
                     + (cv[2] * (1.0f - fu) + cv[3] * fu) * fv;
-            float l, a;
-            sample_atlas(img.tex, u, v, &l, &a);
-            blend_px(px, py, tr * l, tg * l, tb * l, a * ta);
+            float sr, sg, sb, sa;
+            sample_tex(img.tex, u, v, &sr, &sg, &sb, &sa);
+            blend_px(px, py, tr * sr, tg * sg, tb * sb, sa * ta);
         }
     }
 }
@@ -453,6 +489,31 @@ int main(int argc, char **argv)
     render("home", &st, 1000);
     render_rot("home_cw", &st, 1000, 1);
     render_rot("home_ccw", &st, 1000, 2);
+
+    // 2b. the same screens with the user's current Muse avatar, when a raw
+    // 256x256 RGBA dump is available next to the preview (avatar_rgba.bin).
+    {
+        FILE *af = fopen("avatar_rgba.bin", "rb");
+        if (af) {
+            static uint8_t av[256 * 256 * 4];
+            if (fread(av, 1, sizeof(av), af) == sizeof(av)) {
+                ui_set_avatar(av, 256, 256);
+                begin_state(&st, MUSE_STATUS_READY, "online", 1, 0, 1);
+                snprintf(st.last_log, sizeof(st.last_log), "avatar: image 11414 bytes");
+                render("home_avatar", &st, 1000);
+                render_rot("home_avatar_cw", &st, 1000, 1);
+                begin_state(&st, MUSE_STATUS_THINKING, "thinking...", 1, 0, 1);
+                render("home_avatar_thinking", &st, 1300);
+                begin_state(&st, MUSE_STATUS_READY, "online", 1, 0, 1);
+                ui_history_push(0, "Hey Muse!");
+                ui_history_push(1, "Hi! How can I help?");
+                render("chat_avatar", &st, 1600);
+                render_rot("chat_avatar_cw", &st, 1600, 1);
+                ui_clear_avatar();
+            }
+            fclose(af);
+        }
+    }
 
     // 3. thinking, no text yet (typing indicator)
     begin_state(&st, MUSE_STATUS_THINKING, "thinking...", 1, 0, 1);

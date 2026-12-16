@@ -85,6 +85,19 @@ static Tex3DS_SubTexture s_sub[UI_GLYPH_COUNT];
 static C3D_Tex s_logo_tex;
 static Tex3DS_SubTexture s_logo_sub;
 static C2D_Image s_logo_img;
+
+// Current Muse avatar (decoded from the VM Gadget API JPEG) and its round
+// header badge (head crop with a circular alpha mask).
+#define AVATAR_TEX_SIZE 256
+#define AVATAR_BADGE_SIZE 64
+static C3D_Tex s_avatar_tex;
+static Tex3DS_SubTexture s_avatar_sub;
+static C2D_Image s_avatar_img;
+static int s_avatar_on;
+static C3D_Tex s_avatar_badge_tex;
+static Tex3DS_SubTexture s_avatar_badge_sub;
+static C2D_Image s_avatar_badge_img;
+static int s_avatar_badge_on;
 static C3D_RenderTarget *s_top;
 static C3D_RenderTarget *s_bottom;
 
@@ -735,6 +748,189 @@ static void swizzle_atlas_la8(u8 *dst, const u8 *src, int w, int h)
     }
 }
 
+// RGBA8 texels are 4 bytes in the same 8x8 Morton tile order, stored on the
+// 3DS as [alpha, blue, green, red] (tex3ds rgba8888 order; verified against
+// tex3ds source/encode.cpp).
+static void swizzle_tile_rgba8(u8 *dst, const u8 *src, int src_stride)
+{
+    for (int y = 0; y < 8; y++) {
+        for (int x = 0; x < 8; x++) {
+            u32 d = morton8((u32)x, (u32)y);
+            const u8 *s = src + y * src_stride + x * 4;
+            dst[d * 4] = s[3];     // alpha
+            dst[d * 4 + 1] = s[2]; // blue
+            dst[d * 4 + 2] = s[1]; // green
+            dst[d * 4 + 3] = s[0]; // red
+        }
+    }
+}
+
+static void swizzle_atlas_rgba8(u8 *dst, const u8 *src, int w, int h)
+{
+    int tiles_x = w / 8;
+    for (int ty = 0; ty < h; ty += 8) {
+        for (int tx = 0; tx < w; tx += 8) {
+            u8 *tile = dst + ((size_t)(ty / 8) * (size_t)tiles_x + (size_t)(tx / 8)) * 256;
+            swizzle_tile_rgba8(tile, src + ((size_t)ty * (size_t)w + (size_t)tx) * 4, w * 4);
+        }
+    }
+}
+
+// Bilinear RGBA resize (straight alpha; used 1:1 when the source is 256x256).
+static void avatar_resample(const uint8_t *src, int sw, int sh, uint8_t *dst, int dw, int dh)
+{
+    for (int y = 0; y < dh; y++) {
+        float fy = ((float)y + 0.5f) * (float)sh / (float)dh - 0.5f;
+        int y0 = (int)floorf(fy);
+        float ty = fy - (float)y0;
+        if (y0 < 0) { y0 = 0; ty = 0.0f; }
+        int y1 = y0 + 1;
+        if (y1 >= sh) y1 = sh - 1;
+        for (int x = 0; x < dw; x++) {
+            float fx = ((float)x + 0.5f) * (float)sw / (float)dw - 0.5f;
+            int x0 = (int)floorf(fx);
+            float tx = fx - (float)x0;
+            if (x0 < 0) { x0 = 0; tx = 0.0f; }
+            int x1 = x0 + 1;
+            if (x1 >= sw) x1 = sw - 1;
+            const uint8_t *p00 = src + ((size_t)y0 * (size_t)sw + (size_t)x0) * 4;
+            const uint8_t *p10 = src + ((size_t)y0 * (size_t)sw + (size_t)x1) * 4;
+            const uint8_t *p01 = src + ((size_t)y1 * (size_t)sw + (size_t)x0) * 4;
+            const uint8_t *p11 = src + ((size_t)y1 * (size_t)sw + (size_t)x1) * 4;
+            uint8_t *o = dst + ((size_t)y * (size_t)dw + (size_t)x) * 4;
+            for (int c = 0; c < 4; c++) {
+                float top = p00[c] * (1.0f - tx) + p10[c] * tx;
+                float bot = p01[c] * (1.0f - tx) + p11[c] * tx;
+                int v = (int)(top * (1.0f - ty) + bot * ty + 0.5f);
+                o[c] = (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v);
+            }
+        }
+    }
+}
+
+// Round header badge: the character's head (top-centre crop) sampled with
+// premultiplied alpha and masked to a circle with a 1 px anti-aliased rim.
+static void avatar_build_badge(const uint8_t *src, int sw, int sh, uint8_t *dst)
+{
+    int S = sw < sh ? sw : sh;
+    float side = 0.44f * (float)S;
+    float cx = (float)sw * 0.5f;
+    float cy = (float)sh * 0.25f;
+    float x0 = cx - side * 0.5f, y0 = cy - side * 0.5f;
+    int D = AVATAR_BADGE_SIZE;
+    for (int y = 0; y < D; y++) {
+        for (int x = 0; x < D; x++) {
+            float u = x0 + ((float)x + 0.5f) * side / (float)D - 0.5f;
+            float v = y0 + ((float)y + 0.5f) * side / (float)D - 0.5f;
+            int ix = (int)floorf(u), iy = (int)floorf(v);
+            float tx = u - (float)ix, ty = v - (float)iy;
+            float acc[4] = {0, 0, 0, 0};
+            for (int dy = 0; dy < 2; dy++) {
+                for (int dx = 0; dx < 2; dx++) {
+                    int sx = ix + dx, sy = iy + dy;
+                    if (sx < 0) sx = 0;
+                    if (sx >= sw) sx = sw - 1;
+                    if (sy < 0) sy = 0;
+                    if (sy >= sh) sy = sh - 1;
+                    float wgt = (dx ? tx : 1.0f - tx) * (dy ? ty : 1.0f - ty);
+                    const uint8_t *p = src + ((size_t)sy * (size_t)sw + (size_t)sx) * 4;
+                    float a = (float)p[3] / 255.0f;
+                    acc[0] += p[0] * a * wgt;
+                    acc[1] += p[1] * a * wgt;
+                    acc[2] += p[2] * a * wgt;
+                    acc[3] += a * wgt;
+                }
+            }
+            float alpha = acc[3];
+            float rgb[3] = {0, 0, 0};
+            if (alpha > 0.001f) {
+                rgb[0] = acc[0] / alpha;
+                rgb[1] = acc[1] / alpha;
+                rgb[2] = acc[2] / alpha;
+            }
+            float dxp = (float)x + 0.5f - (float)D * 0.5f;
+            float dyp = (float)y + 0.5f - (float)D * 0.5f;
+            float cover = (float)D * 0.5f - sqrtf(dxp * dxp + dyp * dyp);
+            if (cover < 0.0f) cover = 0.0f;
+            if (cover > 1.0f) cover = 1.0f;
+            alpha *= cover;
+            uint8_t *o = dst + ((size_t)y * (size_t)D + (size_t)x) * 4;
+            for (int c = 0; c < 3; c++) {
+                int vv = (int)(rgb[c] + 0.5f);
+                o[c] = (uint8_t)(vv < 0 ? 0 : vv > 255 ? 255 : vv);
+            }
+            o[3] = (uint8_t)(alpha * 255.0f + 0.5f);
+        }
+    }
+}
+
+void ui_set_avatar(const uint8_t *rgba, int w, int h)
+{
+    if (!rgba || w < 8 || h < 8)
+        return;
+    uint8_t *full = (uint8_t *)malloc((size_t)AVATAR_TEX_SIZE * AVATAR_TEX_SIZE * 4);
+    uint8_t *badge = (uint8_t *)malloc((size_t)AVATAR_BADGE_SIZE * AVATAR_BADGE_SIZE * 4);
+    if (!full || !badge) {
+        free(full);
+        free(badge);
+        return;
+    }
+    avatar_resample(rgba, w, h, full, AVATAR_TEX_SIZE, AVATAR_TEX_SIZE);
+    avatar_build_badge(full, AVATAR_TEX_SIZE, AVATAR_TEX_SIZE, badge);
+    ui_clear_avatar();
+    if (C3D_TexInit(&s_avatar_tex, AVATAR_TEX_SIZE, AVATAR_TEX_SIZE, GPU_RGBA8)) {
+        C3D_TexUpload(&s_avatar_tex, full);
+        swizzle_atlas_rgba8((u8 *)s_avatar_tex.data, full, AVATAR_TEX_SIZE, AVATAR_TEX_SIZE);
+        C3D_TexFlush(&s_avatar_tex);
+        C3D_TexSetFilter(&s_avatar_tex, GPU_LINEAR, GPU_LINEAR);
+        C3D_TexSetWrap(&s_avatar_tex, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
+        s_avatar_sub.width = AVATAR_TEX_SIZE;
+        s_avatar_sub.height = AVATAR_TEX_SIZE;
+        s_avatar_sub.left = 0.0f;
+        s_avatar_sub.top = 1.0f;
+        s_avatar_sub.right = 1.0f;
+        s_avatar_sub.bottom = 0.0f;
+        s_avatar_img.tex = &s_avatar_tex;
+        s_avatar_img.subtex = &s_avatar_sub;
+        s_avatar_on = 1;
+    }
+    if (C3D_TexInit(&s_avatar_badge_tex, AVATAR_BADGE_SIZE, AVATAR_BADGE_SIZE, GPU_RGBA8)) {
+        C3D_TexUpload(&s_avatar_badge_tex, badge);
+        swizzle_atlas_rgba8((u8 *)s_avatar_badge_tex.data, badge, AVATAR_BADGE_SIZE, AVATAR_BADGE_SIZE);
+        C3D_TexFlush(&s_avatar_badge_tex);
+        C3D_TexSetFilter(&s_avatar_badge_tex, GPU_LINEAR, GPU_LINEAR);
+        C3D_TexSetWrap(&s_avatar_badge_tex, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
+        s_avatar_badge_sub.width = AVATAR_BADGE_SIZE;
+        s_avatar_badge_sub.height = AVATAR_BADGE_SIZE;
+        s_avatar_badge_sub.left = 0.0f;
+        s_avatar_badge_sub.top = 1.0f;
+        s_avatar_badge_sub.right = 1.0f;
+        s_avatar_badge_sub.bottom = 0.0f;
+        s_avatar_badge_img.tex = &s_avatar_badge_tex;
+        s_avatar_badge_img.subtex = &s_avatar_badge_sub;
+        s_avatar_badge_on = 1;
+    }
+    free(full);
+    free(badge);
+}
+
+void ui_clear_avatar(void)
+{
+    if (s_avatar_on) {
+        C3D_TexDelete(&s_avatar_tex);
+        s_avatar_on = 0;
+    }
+    if (s_avatar_badge_on) {
+        C3D_TexDelete(&s_avatar_badge_tex);
+        s_avatar_badge_on = 0;
+    }
+}
+
+int ui_has_avatar(void)
+{
+    return s_avatar_on;
+}
+
 void ui_set_rotation(int rot)
 {
     rot %= 3;
@@ -824,6 +1020,7 @@ void ui_init(void)
 
 void ui_shutdown(void)
 {
+    ui_clear_avatar();
     C3D_TexDelete(&s_logo_tex);
     C3D_TexDelete(&s_tex);
     C2D_Fini();
@@ -896,12 +1093,47 @@ static void jolly_smile(float cx, float cy, float half_w, float depth, float r, 
     }
 }
 
+// Current Muse avatar still in place of Jolly: same ground shadow, thinking
+// halo, breathing bob and thinking bounce. The picture is square with a small
+// margin around the character (~94% of its height).
+static void draw_avatar_full(float cx, float cy, float h, unsigned now_ms, int thinking)
+{
+    float t = (float)now_ms * 0.001f;
+    oval(cx, cy + h * 0.485f, h * 0.215f, h * 0.030f, col_a(COL_SHADOW, 24));
+    if (thinking) {
+        float pulse = 0.5f + 0.5f * sinf(t * 4.6f);
+        soft_glow(cx, cy, h * 0.80f, COL_ACCENT2, 0.14f + 0.12f * pulse);
+    }
+    float y0 = cy - h * 0.5f + (thinking ? sinf(t * 4.6f) * h * 0.022f : sinf(t * 2.1f) * h * 0.012f);
+    float side = h * 1.12f;
+    float sc = side / (float)AVATAR_TEX_SIZE;
+    C2D_ImageTint tint;
+    C2D_PlainImageTint(&tint, COL_WHITE, 0.0f); // blend 0 = keep texture colours
+    C2D_DrawImageAt(s_avatar_img, cx - side * 0.5f, y0 + h * 0.5f - side * 0.5f, s_z, &tint, sc, sc);
+}
+
+// Round header badge from the avatar's head crop.
+static void draw_avatar_badge(float cx, float cy, float r, unsigned now_ms)
+{
+    (void)now_ms;
+    soft_shadow(cx - r, cy - r, 2 * r, 2 * r, r);
+    float side = 2.0f * r;
+    float sc = side / (float)AVATAR_BADGE_SIZE;
+    C2D_ImageTint tint;
+    C2D_PlainImageTint(&tint, COL_WHITE, 0.0f);
+    C2D_DrawImageAt(s_avatar_badge_img, cx - r, cy - r, s_z, &tint, sc, sc);
+}
+
 // Full-body Jolly standing centred on (cx, cy) with total height h.
 // Proportions measured from Meta's official render: body width ~0.5h, face
 // oval ~0.34h wide, eyes slightly above the face centre, cheeks just outside.
 // wave: right arm waves hello (idle); thinking: bouncy + soft blue halo.
 static void draw_jolly(float cx, float cy, float h, unsigned now_ms, int thinking, int wave)
 {
+    if (s_avatar_on) {
+        draw_avatar_full(cx, cy, h, now_ms, thinking);
+        return;
+    }
     float t = (float)now_ms * 0.001f;
     int blink = jolly_blink(now_ms);
 
@@ -979,6 +1211,10 @@ static void draw_jolly(float cx, float cy, float h, unsigned now_ms, int thinkin
 // Round header avatar: Jolly's face badge (fur ball + face).
 static void draw_jolly_face(float cx, float cy, float r, unsigned now_ms)
 {
+    if (s_avatar_on && s_avatar_badge_on) {
+        draw_avatar_badge(cx, cy, r, now_ms);
+        return;
+    }
     int blink = jolly_blink(now_ms);
     soft_shadow(cx - r, cy - r, 2 * r, 2 * r, r);
     circle(cx, cy, r, COL_JOLLY_FUR_SH);

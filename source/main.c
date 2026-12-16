@@ -19,6 +19,7 @@
 
 #include <3ds.h>
 
+#include "avatar.h"
 #include "muse_link.h"
 #include "motion.h"
 #include "net.h"
@@ -123,6 +124,12 @@ static void on_chat_changed(const char *session_id, const char *title, int is_si
     ui_chat_set_active(session_id, title, is_side, is_side && g_side_new);
     filelog("active chat: %s (%.40s)%s", is_side ? "side" : "main",
             title ? title : "", g_side_new ? " [new]" : "");
+}
+
+// Current Muse avatar arrived (JPEG from the VM Gadget API): decode, show, cache.
+static void on_avatar(const uint8_t *jpeg, size_t len, int64_t updated_ms)
+{
+    avatar_on_fetched(jpeg, len, updated_ms);
 }
 
 static void on_history_begin(void)
@@ -347,6 +354,8 @@ static void start_signin(void)
     }
 }
 
+static unsigned g_avatar_fetch_ms = 0;
+
 static void try_connect(void)
 {
     char err[200] = "";
@@ -356,6 +365,10 @@ static void try_connect(void)
     if (muse_connect(err, sizeof(err)) == 0) {
         g_ui.connected = 1;
         g_ui.error[0] = '\0';
+        // Refresh the current Muse avatar from the VM's Gadget API.
+        avatar_on_connected(muse_vm_id());
+        muse_fetch_avatar();
+        g_avatar_fetch_ms = net_now_ms();
     } else {
         g_ui.connected = 0;
         snprintf(g_ui.error, sizeof(g_ui.error), "%s", err[0] ? err : "connection failed");
@@ -378,6 +391,7 @@ int main(int argc, char **argv)
 
     mkdir("sdmc:/muse", 0777);
     g_logfile = fopen("sdmc:/muse/app.log", "w");
+    avatar_init(); // cached avatar from the last run (falls back to Jolly)
 
     platform_init();
 
@@ -403,7 +417,7 @@ int main(int argc, char **argv)
 
     muse_callbacks_t cbs = {on_status, on_delta, on_done, on_log, on_heard,
                             on_chats, on_history_begin, on_history_msg, on_history_end,
-                            on_chat_changed};
+                            on_chat_changed, on_avatar};
     muse_link_set_callbacks(&cbs);
 
     if (net_init() != 0) {
@@ -600,6 +614,11 @@ int main(int argc, char **argv)
                 ui_chat_picker_close();
                 if (g_ui.error[0] == '\0')
                     snprintf(g_ui.error, sizeof(g_ui.error), "connection lost - press X to retry");
+            }
+            // Pick up an avatar changed on the phone while we stayed connected.
+            if (g_ui.connected && (int32_t)(now - g_avatar_fetch_ms) >= 10 * 60 * 1000) {
+                g_avatar_fetch_ms = now;
+                muse_fetch_avatar();
             }
             // Give up on a voice note that never gets a reply.
             if (g_voice_turn && g_ui.status == MUSE_STATUS_THINKING &&

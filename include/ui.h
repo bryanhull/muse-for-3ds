@@ -2,6 +2,7 @@
 #define MUSE_UI_H
 
 #include <stddef.h>
+#include <stdint.h>
 
 typedef struct {
     int status;             // muse_status_t
@@ -63,6 +64,14 @@ void ui_cycle_rotation(void);
 // Transient snackbar above the input bar (e.g. "Auto-rotate on  •  ZL toggles").
 // Visible for a couple of seconds from now_ms, then fades out.
 void ui_toast(const char *text, unsigned now_ms);
+
+// --- current Muse avatar image ----------------------------------------------
+// RGBA pixels (top-down rows, straight alpha). When set, the picture replaces
+// the procedural Jolly mascot on the home/empty states and its head crop
+// replaces the round header badge. ui_clear_avatar() restores Jolly.
+void ui_set_avatar(const uint8_t *rgba, int w, int h);
+void ui_clear_avatar(void);
+int ui_has_avatar(void);
 
 // --- side chats / chat picker ------------------------------------------------
 #define UI_MAX_CHATS 48

@@ -46,6 +46,10 @@ typedef struct {
     void (*on_history_end)(int count);
     // The active chat changed (switch, new side chat, or fallback to main).
     void (*on_chat_changed)(const char *session_id, const char *title, int is_side);
+    // Current Muse avatar still from the VM's Gadget API: JPEG bytes (256 px
+    // square when the identity offers a jpeg rendition) and the identity's
+    // updated_ms revision. Called only when the avatar changed.
+    void (*on_avatar)(const uint8_t *jpeg, size_t len, int64_t updated_ms);
 } muse_callbacks_t;
 
 void muse_link_set_callbacks(const muse_callbacks_t *cbs);
@@ -114,6 +118,18 @@ int muse_fetch_history(int limit);
 const char *muse_active_chat_id(void);
 const char *muse_active_chat_title(void);
 int muse_active_is_side(void);
+
+// --- current Muse avatar (VM Gadget API, ServiceType::Gadget) ----------------
+// GET /api/gadget/identity -> avatar.image URL -> GET ...avatar?...&size=256&format=jpeg.
+// Async: a changed avatar is delivered through on_avatar. Returns 0 when the
+// identity request was sent, -1 when not connected.
+int muse_fetch_avatar(void);
+// Tell the link which avatar revision is already on disk (0 = none), so a
+// reconnect whose identity still reports the same updated_ms skips the image
+// download.
+void muse_avatar_set_revision(int64_t updated_ms);
+// VM id resolved by the last web sign-in ("" before sign-in).
+const char *muse_vm_id(void);
 
 int muse_is_connected(void);
 

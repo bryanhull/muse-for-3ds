@@ -7,6 +7,7 @@
 | QRCode | `third_party/qrcode` | github.com/ricmoo/QRCode | MIT |
 | noise_core (Noise XX + transport + ServiceCodec + MbedtlsCryptoBackend) | `third_party/noise_core` | `muse-esp32-unchained/esp32/components/noise_core` (Copyright Meta Platforms, Apache-2.0) | Apache-2.0 |
 | DigiCert Global Root G2 / GTS Root R4 certs | `include/ca_certs.h` | copied from `muse-gadget-psp/link/certs` (public root certs) | public |
+| stb_image 2.34 (JPEG decode only) | `third_party/stb/stb_image.h` | github.com/nothings/stb (master) | public domain / MIT |
 
 Project-local overrides:
 
