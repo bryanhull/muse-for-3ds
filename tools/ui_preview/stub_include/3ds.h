@@ -21,7 +21,13 @@ typedef int64_t s64;
 #define KEY_UP      (1u << 6)
 #define KEY_DOWN    (1u << 7)
 #define KEY_RIGHT   (1u << 4)
-#define KEY_CPAD_UP (1u << 28)
-#define KEY_CPAD_DOWN (1u << 29)
+#define KEY_CPAD_RIGHT (1u << 28)
+#define KEY_CPAD_LEFT  (1u << 29)
+#define KEY_CPAD_UP    (1u << 30)
+#define KEY_CPAD_DOWN  (1u << 31)
+#define KEY_CSTICK_RIGHT (1u << 24)
+#define KEY_CSTICK_LEFT  (1u << 25)
+#define KEY_CSTICK_UP    (1u << 26)
+#define KEY_CSTICK_DOWN  (1u << 27)
 
 #endif

@@ -1196,9 +1196,20 @@ static void draw_input_bar(const ui_state_t *st, unsigned now_ms)
     }
 }
 
+// Soft fade from the background colour at the top edge down to transparent, so
+// bubble text scrolling under the floating "Newest" chip dissolves instead of
+// colliding with it.
+static void top_scrim(float h)
+{
+    u32 solid = COL_BG_BOT;
+    u32 clear = col_a(COL_BG_BOT, 0);
+    C2D_DrawRectangle(0, 0, 0.0f, bot_w(), h, solid, solid, clear, clear);
+}
+
 static void draw_newest_chip(unsigned now_ms)
 {
     (void)now_ms;
+    top_scrim(40.0f);
     float w = 82, h = 22;
     float x = bot_w() - w - 10, y = 8;
     soft_shadow(x, y, w, h, 11);
@@ -1332,25 +1343,133 @@ void ui_draw(const ui_state_t *st, unsigned now_ms)
     C3D_FrameEnd(0);
 }
 
-int ui_handle_input(unsigned keys_down)
+#define SCROLL_STEP 34.0f
+#define SCROLL_REPEAT_DELAY 380u // hold this long before auto-repeat starts
+#define SCROLL_REPEAT_RATE 70u   // then one step per this many ms
+
+// KEY_UP / KEY_DOWN already cover both the D-pad and the Circle Pad; the New
+// 3DS C-Stick reports separate bits, so OR them in explicitly.
+#define SCROLL_UP_KEYS (KEY_UP | KEY_CSTICK_UP)
+#define SCROLL_DOWN_KEYS (KEY_DOWN | KEY_CSTICK_DOWN)
+#define NEWEST_KEYS (KEY_RIGHT | KEY_CSTICK_RIGHT)
+
+static int s_repeat_dir;     // +1 scrolling up, -1 scrolling down, 0 idle
+static unsigned s_repeat_at; // next auto-repeat deadline (net_now_ms)
+
+static void scroll_add(float dy)
+{
+    s_scroll_up += dy;
+    if (s_scroll_up < 0)
+        s_scroll_up = 0;
+    if (s_scroll_up > s_scroll_max)
+        s_scroll_up = s_scroll_max;
+}
+
+int ui_handle_input(unsigned keys_down, unsigned keys_held, unsigned now_ms)
 {
     int consumed = 0;
-    float step = 34.0f;
-    if (keys_down & (KEY_UP | KEY_CPAD_UP)) {
-        s_scroll_up += step;
-        if (s_scroll_up > s_scroll_max)
-            s_scroll_up = s_scroll_max;
+
+    if (keys_down & SCROLL_UP_KEYS) {
+        scroll_add(SCROLL_STEP);
+        s_repeat_dir = 1;
+        s_repeat_at = now_ms + SCROLL_REPEAT_DELAY;
         consumed = 1;
-    }
-    if (keys_down & (KEY_DOWN | KEY_CPAD_DOWN)) {
-        s_scroll_up -= step;
-        if (s_scroll_up < 0)
-            s_scroll_up = 0;
+    } else if (keys_down & SCROLL_DOWN_KEYS) {
+        scroll_add(-SCROLL_STEP);
+        s_repeat_dir = -1;
+        s_repeat_at = now_ms + SCROLL_REPEAT_DELAY;
         consumed = 1;
+    } else if (s_repeat_dir > 0 && (keys_held & SCROLL_UP_KEYS)) {
+        if ((int32_t)(now_ms - s_repeat_at) >= 0) {
+            scroll_add(SCROLL_STEP);
+            s_repeat_at = now_ms + SCROLL_REPEAT_RATE;
+            consumed = 1;
+        }
+    } else if (s_repeat_dir < 0 && (keys_held & SCROLL_DOWN_KEYS)) {
+        if ((int32_t)(now_ms - s_repeat_at) >= 0) {
+            scroll_add(-SCROLL_STEP);
+            s_repeat_at = now_ms + SCROLL_REPEAT_RATE;
+            consumed = 1;
+        }
+    } else {
+        s_repeat_dir = 0;
     }
-    if (keys_down & KEY_RIGHT) {
+
+    if (keys_down & NEWEST_KEYS) {
         s_scroll_up = 0;
+        s_repeat_dir = 0;
         consumed = 1;
     }
     return consumed;
+}
+
+// --- touch-screen scrolling -------------------------------------------------
+
+#define NEWEST_CHIP_W 82.0f
+#define NEWEST_CHIP_H 22.0f
+#define NEWEST_CHIP_Y 8.0f
+
+static int s_touch_on;      // touch started on the chat (drag scroll)
+static int s_touch_chip;    // touch started on the "Newest" chip (tap)
+static float s_touch_y0;
+static float s_touch_scroll0;
+
+void ui_handle_touch(int down, int held, int up, int px, int py)
+{
+    // Physical bottom-screen pixel -> UI canvas coordinates (undo apply_view).
+    float u, v;
+    if (s_rot == ROT_CW) {
+        u = 240.0f - (float)py;
+        v = (float)px;
+    } else if (s_rot == ROT_CCW) {
+        u = (float)py;
+        v = 320.0f - (float)px;
+    } else {
+        u = (float)px;
+        v = (float)py;
+    }
+
+    if (down) {
+        s_touch_on = 0;
+        s_touch_chip = 0;
+        float chip_x = bot_w() - NEWEST_CHIP_W - 10.0f;
+        if (s_scroll_up > 1.0f && u >= chip_x && u <= chip_x + NEWEST_CHIP_W &&
+            v >= NEWEST_CHIP_Y - 4.0f && v <= NEWEST_CHIP_Y + NEWEST_CHIP_H + 4.0f) {
+            s_touch_chip = 1;
+            s_touch_on = 1;
+        } else if (v < chat_view_h() && s_scroll_max > 0.0f) {
+            // Drag the conversation like a touch list: pulling down reveals
+            // older messages, pushing up returns toward the newest.
+            s_touch_on = 1;
+            s_touch_y0 = v;
+            s_touch_scroll0 = s_scroll_up;
+        }
+        return;
+    }
+
+    if (!s_touch_on)
+        return;
+
+    if (held) {
+        if (s_touch_chip) {
+            // Finger slid off the chip: cancel the tap.
+            if (u < bot_w() - NEWEST_CHIP_W - 22.0f || u > bot_w() - 2.0f ||
+                v < NEWEST_CHIP_Y - 16.0f || v > NEWEST_CHIP_Y + NEWEST_CHIP_H + 16.0f)
+                s_touch_chip = 0;
+            return;
+        }
+        float ns = s_touch_scroll0 + (v - s_touch_y0);
+        if (ns < 0)
+            ns = 0;
+        if (ns > s_scroll_max)
+            ns = s_scroll_max;
+        s_scroll_up = ns;
+    }
+
+    if (up) {
+        if (s_touch_chip)
+            s_scroll_up = 0; // tapped "Newest": jump back to the latest message
+        s_touch_on = 0;
+        s_touch_chip = 0;
+    }
 }

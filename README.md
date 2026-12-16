@@ -223,7 +223,8 @@ send the take to Muse as a voice note. With the screens rotated sideways
 - `Y` — forget cookie and sign in again
 - `SELECT` — rotate both screens 90 degrees (upright / clockwise / counter-clockwise); turns auto-rotate off if it was on
 - `ZL` — toggle auto-rotate (screens follow how the console is held, via the motion sensor)
-- `D-pad` / `C-pad` up-down — scroll the chat; `RIGHT` — jump to newest
+- `D-pad` / `C-pad` / `C-stick` up-down — scroll the chat (hold to repeat); `RIGHT` — jump to newest
+- Touch screen — drag the conversation to scroll back; tap the "Newest ▼" chip to jump to the latest message
 - `START` — exit
 
 ## Colours

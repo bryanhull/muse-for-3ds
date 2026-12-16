@@ -249,6 +249,51 @@ void C2D_DrawImageAt(C2D_Image img, float x, float y, float z, const C2D_ImageTi
     }
 }
 
+bool C2D_DrawRectangle(float x, float y, float z, float w, float h,
+                       u32 clr0, u32 clr1, u32 clr2, u32 clr3)
+{
+    (void)z;
+    // Bilinear per-corner colour interpolation (clr0 TL, clr1 TR, clr2 BL,
+    // clr3 BR), matching citro2d's gradient rectangle.
+    float c[4][4];
+    unpack(clr0, &c[0][0], &c[0][1], &c[0][2], &c[0][3]);
+    unpack(clr1, &c[1][0], &c[1][1], &c[1][2], &c[1][3]);
+    unpack(clr2, &c[2][0], &c[2][1], &c[2][2], &c[2][3]);
+    unpack(clr3, &c[3][0], &c[3][1], &c[3][2], &c[3][3]);
+    float xs[4] = {x, x + w, x, x + w};
+    float ys[4] = {y, y, y + h, y + h};
+    float minx = 1e9f, maxx = -1e9f, miny = 1e9f, maxy = -1e9f;
+    for (int i = 0; i < 4; i++) {
+        float sx = vm_a * xs[i] + vm_b * ys[i] + vm_tx;
+        float sy = vm_c * xs[i] + vm_d * ys[i] + vm_ty;
+        if (sx < minx) minx = sx;
+        if (sx > maxx) maxx = sx;
+        if (sy < miny) miny = sy;
+        if (sy > maxy) maxy = sy;
+    }
+    int x0 = (int)floorf(minx), x1 = (int)ceilf(maxx);
+    int y0 = (int)floorf(miny), y1 = (int)ceilf(maxy);
+    for (int py = y0; py < y1; py++) {
+        for (int px = x0; px < x1; px++) {
+            float dx = (float)px + 0.5f - vm_tx;
+            float dy = (float)py + 0.5f - vm_ty;
+            float cx = vm_a * dx + vm_c * dy;
+            float cy = vm_b * dx + vm_d * dy;
+            if (cx < x || cx > x + w || cy < y || cy > y + h)
+                continue;
+            float fu = (cx - x) / w, fv = (cy - y) / h;
+            float col[4];
+            for (int k = 0; k < 4; k++) {
+                float top = c[0][k] * (1.0f - fu) + c[1][k] * fu;
+                float bot = c[2][k] * (1.0f - fu) + c[3][k] * fu;
+                col[k] = top * (1.0f - fv) + bot * fv;
+            }
+            blend_px(px, py, col[0], col[1], col[2], col[3]);
+        }
+    }
+    return true;
+}
+
 void C2D_DrawRectSolid(float x, float y, float z, float w, float h, u32 clr)
 {
     (void)z;

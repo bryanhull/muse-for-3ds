@@ -294,6 +294,8 @@ int main(int argc, char **argv)
     while (aptMainLoop()) {
         hidScanInput();
         u32 down = hidKeysDown();
+        u32 held = hidKeysHeld();
+        u32 released = hidKeysUp();
 
         if (down & KEY_START)
             break;
@@ -304,8 +306,20 @@ int main(int argc, char **argv)
         // for push-to-talk.
         rotation_step(down);
 
-        if (ui_handle_input(down))
-            down &= ~(KEY_UP | KEY_DOWN | KEY_CPAD_UP | KEY_CPAD_DOWN | KEY_RIGHT);
+        // Chat scrolling: D-pad / Circle Pad / C-Stick (holding repeats) and
+        // drag or tap the "Newest" chip on the touch screen.
+        if (ui_handle_input(down, held, net_now_ms()))
+            down &= ~(KEY_UP | KEY_DOWN | KEY_RIGHT | KEY_CSTICK_UP | KEY_CSTICK_DOWN |
+                      KEY_CSTICK_RIGHT);
+        {
+            touchPosition tp;
+            hidTouchRead(&tp);
+            int t_down = (down & KEY_TOUCH) != 0;
+            int t_held = (held & KEY_TOUCH) != 0 && !t_down;
+            int t_up = (released & KEY_TOUCH) != 0;
+            if (t_down || t_held || t_up)
+                ui_handle_touch(t_down, t_held, t_up, (int)tp.px, (int)tp.py);
+        }
 
         if (g_ui.signin_active) {
             if (signin_server_poll()) {

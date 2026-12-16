@@ -57,6 +57,8 @@ void C2D_ViewRotate(float rotation);
 void C2D_PlainImageTint(C2D_ImageTint *tint, u32 color, float alpha);
 void C2D_DrawImageAt(C2D_Image img, float x, float y, float z, const C2D_ImageTint *tint,
                      float scaleX, float scaleY);
+bool C2D_DrawRectangle(float x, float y, float z, float w, float h,
+                       u32 clr0, u32 clr1, u32 clr2, u32 clr3);
 void C2D_DrawRectSolid(float x, float y, float z, float w, float h, u32 clr);
 void C2D_DrawCircleSolid(float x, float y, float z, float r, u32 clr);
 void C3D_FrameBegin(int mode);

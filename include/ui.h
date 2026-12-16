@@ -34,8 +34,15 @@ void ui_stream_append(const char *text);
 void ui_stream_reset(void);
 void ui_history_clear(void);
 
-// Returns 1 if the key was consumed (chat scrolling).
-int ui_handle_input(unsigned keys_down);
+// Returns 1 if the key was consumed (chat scrolling). Up/down scroll the chat
+// (D-pad, Circle Pad or C-Stick; holding repeats) and right jumps back to the
+// newest message.
+int ui_handle_input(unsigned keys_down, unsigned keys_held, unsigned now_ms);
+
+// Touch-screen input on the bottom screen, in physical screen pixels
+// (px 0..319, py 0..239); down/held/up mirror the KEY_TOUCH edges. Dragging
+// scrolls the chat; tapping the "Newest" chip jumps back to the latest message.
+void ui_handle_touch(int down, int held, int up, int px, int py);
 
 // Screen rotation for holding the console sideways (L/R under the thumbs):
 // 0 = upright, 1 = rotated 90 deg clockwise (console turned clockwise, top
