@@ -41,6 +41,7 @@ static int g_ptt_latched = 0;   // auto-finished at max length; wait for release
 static int g_voice_turn = 0;    // a voice note is awaiting transcript/reply
 static char draft[1024], owner[160], resume_id[64], resume_title[96];
 static int resume_side, retry_count, sleeping, wake_pending;
+static int connecting;
 static unsigned next_retry;
 static aptHookCookie hook;
 static void lifecycle(APT_HookType type, void *unused)
@@ -368,6 +369,7 @@ static void clear_account_ui(void)
     memset(resume_id,0,sizeof(resume_id));
     memset(resume_title,0,sizeof(resume_title));
     resume_side = g_side_new = g_chat_n = retry_count = 0;
+    connecting = 0;
     memset(g_chat_items,0,sizeof(g_chat_items));
     ui_forget();
     g_ui.connected = g_ui.have_cookie = 0;
@@ -417,6 +419,8 @@ static void try_connect(void)
     g_ui.status = MUSE_STATUS_CONNECTING;
     snprintf(g_ui.detail, sizeof(g_ui.detail), "connecting...");
     int rc = muse_connect(err, sizeof(err));
+    connecting = rc == MUSE_CONNECT_PENDING;
+    if (connecting) return;
     if (!rc) {
         if (*owner && strcmp(owner,muse_vm_id())) {
             clear_account_ui();
@@ -522,7 +526,8 @@ int main(int argc, char **argv)
         if (sleeping || wake_pending) {
             sleeping = wake_pending = 0;
             speech_stop();
-            if (g_ui.connected) {
+            if (g_ui.connected || connecting) {
+                connecting = 0;
                 muse_disconnect();
                 reconnect_later();
             }
@@ -530,6 +535,11 @@ int main(int argc, char **argv)
         }
         speech_pump();
         if (down & KEY_Y) { forget_account(); ui_draw(&g_ui,net_now_ms()); continue; }
+        if (connecting) {
+            try_connect();
+            ui_draw(&g_ui,net_now_ms());
+            continue;
+        }
         if (g_ptt_recording && (down & (KEY_B|KEY_X))) {
             ptt_abort();
             g_ptt_latched = 1;

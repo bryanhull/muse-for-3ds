@@ -82,6 +82,9 @@ struct Link {
     std::vector<uint8_t> wsOut, svcScratch, envScratch, tfScratch, srScratch, wsRx;
     std::vector<HeaderView> hdrStorage;
 
+    enum class Phase { Session, Token, Dial, TLS, Upgrade, Hello, Handshake, Register, Wait };
+    Phase phase = Phase::Session;
+    uint32_t phase_start = 0;
     bool connected = false;
     bool registered = false;
     char register_id[48] = {0};
@@ -302,7 +305,7 @@ static void load_node_id(Link *l)
 // web sign-in chain
 // ---------------------------------------------------------------------------
 
-extern "C" int muse_web_signin(const char *cookie_in, char *err, size_t err_cap)
+static int web_session(const char *cookie_in, char *err, size_t err_cap)
 {
     char cookie[MUSE_COOKIE_MAX];
     sanitize_cookie(cookie_in, cookie, sizeof(cookie));
@@ -351,6 +354,13 @@ extern "C" int muse_web_signin(const char *cookie_in, char *err, size_t err_cap)
         http_response_free(&resp);
     }
 
+    return 0;
+}
+
+static int web_token(char *err, size_t err_cap)
+{
+    char cookie_hdr[MUSE_COOKIE_MAX + 64];
+    snprintf(cookie_hdr, sizeof(cookie_hdr), "Cookie: hatch_sess=%s", g_link->cookie);
     // 2. POST /api/hatch/token
     {
         cJSON *body = cJSON_CreateObject();
@@ -414,6 +424,12 @@ extern "C" int muse_web_signin(const char *cookie_in, char *err, size_t err_cap)
     cb_log("web chain ok: vm %.36s, token %u chars, notary %u chars", g_link->vm_id,
            (unsigned)strlen(g_link->token), (unsigned)strlen(g_link->notary));
     return 0;
+}
+
+extern "C" int muse_web_signin(const char *cookie, char *err, size_t err_cap)
+{
+    int rc = web_session(cookie, err, err_cap);
+    return rc ? rc : web_token(err, err_cap);
 }
 
 // ---------------------------------------------------------------------------
@@ -1457,6 +1473,7 @@ extern "C" void muse_disconnect(void)
     Link *l = g_link;
     if (!l)
         return;
+    l->phase = Link::Phase::Session;
     if (l->session) {
         delete l->session;
         l->session = nullptr;
@@ -1570,6 +1587,195 @@ static int build_upgrade_path(Link *l, char *out, size_t cap)
     return (n > 0 && (size_t)n < cap) ? 0 : -1;
 }
 
+static int advance_connect(Link *l, char *err, size_t err_cap)
+{
+    using Phase = Link::Phase;
+    switch (l->phase) {
+    case Phase::Session: {
+        load_node_id(l);
+
+        char cookie[MUSE_COOKIE_MAX];
+        if (!muse_cookie_load(cookie, sizeof(cookie))) {
+            snprintf(err, err_cap, "not signed in");
+            return -1;
+        }
+        set_status(l, MUSE_STATUS_SIGNING_IN, "Signing in to muse.ai...");
+        int rc = web_session(cookie, err, err_cap);
+        if (rc != 0)
+            return rc == -1 ? MUSE_AUTH_REJECTED : -1;
+        l->phase = Phase::Token;
+        return MUSE_CONNECT_PENDING;
+    }
+    case Phase::Token: {
+        if (web_token(err, err_cap)) return -1;
+        l->phase = Phase::Dial;
+        return MUSE_CONNECT_PENDING;
+    }
+    case Phase::Dial: {
+        set_status(l, MUSE_STATUS_CONNECTING, "Reaching the Muse gateway...");
+        l->wsOut.assign(WS_OUT_CAP, 0);
+        l->svcScratch.assign(SCRATCH_CAP, 0);
+        l->envScratch.assign(SCRATCH_CAP, 0);
+        l->tfScratch.assign(SCRATCH_CAP, 0);
+        l->srScratch.assign(SCRATCH_CAP, 0);
+        l->wsRx.assign(160 * 1024, 0);
+        l->hdrStorage.assign(16, HeaderView{});
+
+        l->fd = net_tcp_connect(GATEWAY_HOST, GATEWAY_PORT, 15000);
+        if (l->fd < 0) {
+            snprintf(err, err_cap, "cannot reach %s", GATEWAY_HOST);
+            return -1;
+        }
+        l->phase = Phase::TLS;
+        return MUSE_CONNECT_PENDING;
+    }
+    case Phase::TLS: {
+        if (tls_connect(&l->tls, l->fd, GATEWAY_HOST) != 0) {
+            snprintf(err, err_cap, "TLS: %s", tls_last_error());
+            net_close(l->fd);
+            l->fd = -1;
+            return -1;
+        }
+        l->tls_up = true;
+        l->phase = Phase::Upgrade;
+        return MUSE_CONNECT_PENDING;
+    }
+    case Phase::Upgrade: {
+        char *path = (char *)malloc(8192);
+        if (!path) {
+            snprintf(err, err_cap, "out of memory");
+            return -1;
+        }
+        if (build_upgrade_path(l, path, 8192) != 0) {
+            free(path);
+            snprintf(err, err_cap, "upgrade path too long");
+            return -1;
+        }
+        int wrc = ws_connect(&l->ws, &l->tls, GATEWAY_HOST, path, NULL, 15000);
+        free(path);
+        if (wrc != 0) {
+            if (wrc > 0)
+                snprintf(err, err_cap, "gateway refused the upgrade (HTTP %d)", wrc);
+            else
+                snprintf(err, err_cap, "websocket upgrade failed");
+            return -1;
+        }
+        l->ws_up = true;
+        l->phase = Phase::Hello;
+        return MUSE_CONNECT_PENDING;
+    }
+    case Phase::Hello: {
+        // Noise XX handshake.
+        set_status(l, MUSE_STATUS_CONNECTING, "Noise handshake...");
+        l->session = new ClientSession(l->crypto);
+        {
+            StatusWithSize m1 = l->session->WriteHandshakeMessage1(ByteSpan(l->wsOut.data(), l->wsOut.size()));
+            if (!m1.ok() || ws_send_binary(&l->ws, l->wsOut.data(), m1.size()) != 0) {
+                snprintf(err, err_cap, "handshake msg1 failed");
+                return -1;
+            }
+        }
+        l->phase_start = net_now_ms();
+        l->phase = Phase::Handshake;
+        return MUSE_CONNECT_PENDING;
+    }
+    case Phase::Handshake: {
+        // Wait for the gateway in short slices.
+        {
+            int n = ws_recv(&l->ws, l->wsRx.data(), l->wsRx.size(), 3);
+            if (n == 0 && net_now_ms() - l->phase_start < 15000)
+                return MUSE_CONNECT_PENDING;
+            if (n <= 0) {
+                snprintf(err, err_cap, "no handshake reply from gateway");
+                return -1;
+            }
+            uint8_t peer_extra[256];
+            size_t peer_extra_written = 0;
+            Status s2 = l->session->ReadHandshakeMessage2(
+                ConstByteSpan(l->wsRx.data(), (size_t)n), ByteSpan(peer_extra, sizeof(peer_extra)),
+                peer_extra_written);
+            if (!s2.ok()) {
+                snprintf(err, err_cap, "handshake msg2 rejected: %s", s2.str());
+                return -1;
+            }
+            ConstByteSpan empty_auth(static_cast<const uint8_t *>(nullptr), 0);
+            StatusWithSize m3 = l->session->WriteHandshakeMessage3(
+                empty_auth, ByteSpan(l->wsOut.data(), l->wsOut.size()));
+            if (!m3.ok() || ws_send_binary(&l->ws, l->wsOut.data(), m3.size()) != 0) {
+                snprintf(err, err_cap, "handshake msg3 failed");
+                return -1;
+            }
+            if (!l->session->isEstablished()) {
+                snprintf(err, err_cap, "noise session not established");
+                return -1;
+            }
+        }
+        cb_log("noise session established");
+        l->phase = Phase::Register;
+        return MUSE_CONNECT_PENDING;
+    }
+    case Phase::Register: {
+        // Open POST /link-control and register.
+        set_status(l, MUSE_STATUS_CONNECTING, "Registering gadget...");
+        l->next_stream_id = 1;
+        l->ctrl_stream = open_stream(l, SK_CTRL, "POST", "/link-control", NULL, 0, NULL, 0, false);
+        if (!l->ctrl_stream) {
+            snprintf(err, err_cap, "cannot open /link-control");
+            return -1;
+        }
+        make_uuid(l->register_id, sizeof(l->register_id));
+        char *reg = build_register_json(l, l->register_id);
+        if (!reg || !ctrl_send_json(l, reg)) {
+            if (reg)
+                cJSON_free(reg);
+            snprintf(err, err_cap, "cannot send link.register");
+            return -1;
+        }
+        cJSON_free(reg);
+
+        l->connected = true;
+        l->last_rx = l->last_ping_ms = net_now_ms();
+        l->phase_start = net_now_ms();
+        l->phase = Phase::Wait;
+        return MUSE_CONNECT_PENDING;
+    }
+    case Phase::Wait: {
+        // Registration must not monopolize input and rendering.
+        if (net_now_ms() - l->phase_start >= 15000) {
+            snprintf(err, err_cap, "link.register timed out");
+            return -1;
+        }
+        if (muse_poll(3) < 0) {
+            snprintf(err, err_cap, "connection lost during registration");
+            return -1;
+        }
+        if (!l->registered && l->connected)
+            return MUSE_CONNECT_PENDING;
+        if (!l->registered) {
+            snprintf(err, err_cap, "registration failed");
+            return -1;
+        }
+
+        // A fresh connection starts on the main chat and follows it; the history
+        // replay is fetched once the subscription is accepted.
+        l->chat_id[0] = '\0';
+        snprintf(l->chat_title, sizeof(l->chat_title), "Main chat");
+        l->chat_is_side = false;
+        l->chat_pending_new = false;
+        notify_chat_changed(l);
+        if (open_subscribe(l, true, MUSE_HISTORY_LIMIT) != 0) {
+            snprintf(err, err_cap, "cannot open /chat/subscribe");
+            return -1;
+        }
+
+        set_status(l, MUSE_STATUS_CONNECTING, "Loading chat...");
+        cb_log("connected to VM %.36s", l->vm_id);
+        return 0;
+    }
+    }
+    return -1;
+}
+
 extern "C" int muse_connect(char *err, size_t err_cap)
 {
     if (err && err_cap)
@@ -1577,168 +1783,11 @@ extern "C" int muse_connect(char *err, size_t err_cap)
     if (!g_link)
         g_link = new Link();
     Link *l = g_link;
-    if (l->connected)
-        return 0;
-
-    load_node_id(l);
-
-    // Ensure we have the web-chain credentials.
-    { // Always reload credentials, including after a failed connection.
-        char cookie[MUSE_COOKIE_MAX];
-        if (!muse_cookie_load(cookie, sizeof(cookie))) {
-            snprintf(err, err_cap, "not signed in");
-            return -1;
-        }
-        set_status(l, MUSE_STATUS_SIGNING_IN, "Signing in to muse.ai...");
-        int rc = muse_web_signin(cookie, err, err_cap);
-        if (rc != 0)
-            return rc == -1 ? MUSE_AUTH_REJECTED : -1;
-    }
-
-    set_status(l, MUSE_STATUS_CONNECTING, "Reaching the Muse gateway...");
-    l->wsOut.assign(WS_OUT_CAP, 0);
-    l->svcScratch.assign(SCRATCH_CAP, 0);
-    l->envScratch.assign(SCRATCH_CAP, 0);
-    l->tfScratch.assign(SCRATCH_CAP, 0);
-    l->srScratch.assign(SCRATCH_CAP, 0);
-    l->wsRx.assign(160 * 1024, 0);
-    l->hdrStorage.assign(16, HeaderView{});
-
-    l->fd = net_tcp_connect(GATEWAY_HOST, GATEWAY_PORT, 15000);
-    if (l->fd < 0) {
-        snprintf(err, err_cap, "cannot reach %s", GATEWAY_HOST);
-        return -1;
-    }
-    if (tls_connect(&l->tls, l->fd, GATEWAY_HOST) != 0) {
-        snprintf(err, err_cap, "TLS: %s", tls_last_error());
-        net_close(l->fd);
-        l->fd = -1;
-        return -1;
-    }
-    l->tls_up = true;
-
-    char *path = (char *)malloc(8192);
-    if (!path) {
-        snprintf(err, err_cap, "out of memory");
-        muse_disconnect();
-        return -1;
-    }
-    if (build_upgrade_path(l, path, 8192) != 0) {
-        free(path);
-        snprintf(err, err_cap, "upgrade path too long");
-        muse_disconnect();
-        return -1;
-    }
-    int wrc = ws_connect(&l->ws, &l->tls, GATEWAY_HOST, path, NULL, 15000);
-    free(path);
-    if (wrc != 0) {
-        if (wrc > 0)
-            snprintf(err, err_cap, "gateway refused the upgrade (HTTP %d)", wrc);
-        else
-            snprintf(err, err_cap, "websocket upgrade failed");
-        muse_disconnect();
-        return -1;
-    }
-    l->ws_up = true;
-
-    // Noise XX handshake.
-    set_status(l, MUSE_STATUS_CONNECTING, "Noise handshake...");
-    l->session = new ClientSession(l->crypto);
-    {
-        StatusWithSize m1 = l->session->WriteHandshakeMessage1(ByteSpan(l->wsOut.data(), l->wsOut.size()));
-        if (!m1.ok() || ws_send_binary(&l->ws, l->wsOut.data(), m1.size()) != 0) {
-            snprintf(err, err_cap, "handshake msg1 failed");
-            muse_disconnect();
-            return -1;
-        }
-        int n = ws_recv(&l->ws, l->wsRx.data(), l->wsRx.size(), 15000);
-        if (n <= 0) {
-            snprintf(err, err_cap, "no handshake reply from gateway");
-            muse_disconnect();
-            return -1;
-        }
-        uint8_t peer_extra[256];
-        size_t peer_extra_written = 0;
-        Status s2 = l->session->ReadHandshakeMessage2(
-            ConstByteSpan(l->wsRx.data(), (size_t)n), ByteSpan(peer_extra, sizeof(peer_extra)),
-            peer_extra_written);
-        if (!s2.ok()) {
-            snprintf(err, err_cap, "handshake msg2 rejected: %s", s2.str());
-            muse_disconnect();
-            return -1;
-        }
-        ConstByteSpan empty_auth(static_cast<const uint8_t *>(nullptr), 0);
-        StatusWithSize m3 = l->session->WriteHandshakeMessage3(
-            empty_auth, ByteSpan(l->wsOut.data(), l->wsOut.size()));
-        if (!m3.ok() || ws_send_binary(&l->ws, l->wsOut.data(), m3.size()) != 0) {
-            snprintf(err, err_cap, "handshake msg3 failed");
-            muse_disconnect();
-            return -1;
-        }
-        if (!l->session->isEstablished()) {
-            snprintf(err, err_cap, "noise session not established");
-            muse_disconnect();
-            return -1;
-        }
-    }
-    cb_log("noise session established");
-
-    // Open POST /link-control and register.
-    set_status(l, MUSE_STATUS_CONNECTING, "Registering gadget...");
-    l->next_stream_id = 1;
-    l->ctrl_stream = open_stream(l, SK_CTRL, "POST", "/link-control", NULL, 0, NULL, 0, false);
-    if (!l->ctrl_stream) {
-        snprintf(err, err_cap, "cannot open /link-control");
-        muse_disconnect();
-        return -1;
-    }
-    make_uuid(l->register_id, sizeof(l->register_id));
-    char *reg = build_register_json(l, l->register_id);
-    if (!reg || !ctrl_send_json(l, reg)) {
-        if (reg)
-            cJSON_free(reg);
-        snprintf(err, err_cap, "cannot send link.register");
-        muse_disconnect();
-        return -1;
-    }
-    cJSON_free(reg);
-
-    l->connected = true;
-    l->last_rx = l->last_ping_ms = net_now_ms();
-    uint32_t deadline = net_now_ms() + 15000;
-    while (!l->registered && l->connected) {
-        if ((int32_t)(deadline - net_now_ms()) <= 0) {
-            snprintf(err, err_cap, "link.register timed out");
-            muse_disconnect();
-            return -1;
-        }
-        if (muse_poll(150) < 0) {
-            snprintf(err, err_cap, "connection lost during registration");
-            return -1;
-        }
-    }
-    if (!l->registered) {
-        snprintf(err, err_cap, "registration failed");
-        muse_disconnect();
-        return -1;
-    }
-
-    // A fresh connection starts on the main chat and follows it; the history
-    // replay is fetched once the subscription is accepted.
-    l->chat_id[0] = '\0';
-    snprintf(l->chat_title, sizeof(l->chat_title), "Main chat");
-    l->chat_is_side = false;
-    l->chat_pending_new = false;
-    notify_chat_changed(l);
-    if (open_subscribe(l, true, MUSE_HISTORY_LIMIT) != 0) {
-        snprintf(err, err_cap, "cannot open /chat/subscribe");
-        muse_disconnect();
-        return -1;
-    }
-
-    set_status(l, MUSE_STATUS_CONNECTING, "Loading chat...");
-    cb_log("connected to VM %.36s", l->vm_id);
-    return 0;
+    if (l->connected && l->phase == Link::Phase::Session) return 0;
+    int rc = advance_connect(l, err, err_cap);
+    if (rc < 0) muse_disconnect();
+    if (!rc) l->phase = Link::Phase::Session;
+    return rc;
 }
 
 // ---------------------------------------------------------------------------

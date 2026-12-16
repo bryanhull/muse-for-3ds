@@ -51,7 +51,7 @@ int ws_connect(ws_t*,tls_t*,const char*,const char*,const char*,int) { std::abor
 void ws_free(ws_t*) {}
 int ws_send_binary(ws_t*,const uint8_t*,size_t) { std::abort(); }
 int ws_send_ping(ws_t*) { std::abort(); }
-int ws_recv(ws_t*,uint8_t*,size_t,int) { std::abort(); }
+int ws_recv(ws_t*,uint8_t*,size_t,int ms) { if (ms != 3) std::abort(); return 0; }
 }
 static int failures, done_count, transcript_seen;
 static std::string final_text;
@@ -149,6 +149,12 @@ int main() {
     muse_connect(err,sizeof(err));
     printf("  reconnect with all files absent reached: %s\n",err);
     check("disconnect then missing cookie requires sign-in before TCP",strcmp(err,"not signed in")==0);
+    l->phase=Link::Phase::Handshake;
+    l->phase_start=net_now_ms();
+    check("handshake yields to input",muse_connect(err,sizeof(err))==MUSE_CONNECT_PENDING);
+    l->phase_start-=15001;
+    check("expired handshake resets connection",muse_connect(err,sizeof(err))<0 &&
+          l->phase==Link::Phase::Session);
     muse_disconnect(); delete g_link; g_link=nullptr;
     printf("link assertions failed: %d\n",failures);
     return failures?1:0;

@@ -78,9 +78,9 @@ int muse_cookie_save(const char *cookie);      // 0 ok, <0 error
 // Returns 0 ok; -1 auth rejected (401/403); -2 network/protocol error.
 int muse_web_signin(const char *cookie, char *err, size_t err_cap);
 
-// Full session connect (blocking): TLS -> WS upgrade -> Noise XX ->
-// POST /link-control -> link.register -> POST /chat/subscribe.
-// Returns 0 ok, -1 failure (err filled).
+// Advance one phase per frame until 0 (subscribing) or a negative error.
+// Individual HTTPS, TCP, TLS and upgrade operations are synchronous.
+#define MUSE_CONNECT_PENDING 1
 int muse_connect(char *err, size_t err_cap);
 void muse_disconnect(void);
 #define MUSE_AUTH_REJECTED (-10)
