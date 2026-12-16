@@ -86,7 +86,8 @@ Needs custom firmware (Luma3DS): either the Homebrew Launcher (`.3dsx`) or FBI
 3. Launch Muse. The old QR code and local HTTP server have been removed.
    Press `X` to reconnect. A rejected web session requires a fresh cookie.
    After a network interruption the app retries with increasing delays.
-   Connecting and individual network writes can still stall the UI.
+   The client handles input between connection stages. Individual web
+   requests, DNS, TCP, TLS, upgrades and writes can still stall the UI.
 4. Press `Y` to forget credentials, avatar, conversation state and local log.
    Check for deletion errors. Keep the SD card private. Device identity
    (`node_id.txt`) and rotation settings are separate from chat history.
@@ -101,6 +102,8 @@ Tap a Muse reply to pin a larger copy above the conversation. Use Up and Down
 to page, drag below to browse, and press B to close. Rotation keeps your
 place. A new answer leaves the pinned text in view. The history holds up to
 60 bubbles with a 6,000-byte buffer per message. Longer text may be clipped.
+The font includes Latin-1 and common punctuation. Unsupported characters
+display as question marks.
 
 Press Right in the reader to start or stop **experimental local speech**.
 Playback uses the console DSP and a synthetic English voice. Numbers and

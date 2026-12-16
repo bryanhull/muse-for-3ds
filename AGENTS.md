@@ -124,7 +124,7 @@ Asset generators:
 
 | Script | Output | Notes |
 |---|---|---|
-| `python tools/make-font.py` | `include/ui_atlas.h` | Bakes Segoe UI 11/14/13b/17b/23b into a 512x256 LA8 atlas. Codepoints are ASCII 32..126 plus `EXTRA`; add any new symbol (ellipsis, arrows, bullets, etc.) to `EXTRA` and regenerate. Font paths are hardcoded to Windows fonts. |
+| `python tools/make-font.py` | `include/ui_atlas.h` | Bakes Segoe UI 11/14/13b/17b/23b into a 512x512 LA8 atlas. Codepoints are ASCII 32..126 plus `EXTRA`; add any new symbol (ellipsis, arrows, bullets, etc.) to `EXTRA` and regenerate. Font paths are hardcoded to Windows fonts. |
 | `python tools/make-logo.py` | `include/ui_logo.h` | Rasterises `resources/muse-logo.svg` into a 64x64 LA8 mask. |
 | `python tools/make-art.py` (`make art`) | `resources/icon.png`, `banner.png`, `banner.wav` | Draws Jolly's icon procedurally with Pillow; banner uses the earlier dark-blue styling. |
 | `python tools/make-screenshots.py` | `docs/screenshots/*.png` | Needs `preview.exe`; uses Segoe UI fonts and the Muse logo. |
@@ -397,7 +397,7 @@ Important limits and timeouts:
 |---|---|---|
 | Cookie buffer | `MUSE_COOKIE_MAX = 2048` (valid length 16..2047; real cookies have been ~920 chars) | `muse_link.h` / `muse_link.cpp` |
 | Gateway | `hatch.metaaivm.com:443`, `/v1/noise`, `app_id=hatch-web` | `muse_link.cpp` |
-| Noise handshake / register / dial timeouts | 15 s each; registration polled every 150 ms | `muse_link.cpp` |
+| Noise handshake / register / dial timeouts | 15 s each; registration polled in 3 ms slices | `muse_link.cpp` |
 | WebSocket keepalive | Ping every 15 s | `muse_poll` |
 | Poll slice | `muse_poll(16)` from the main loop | `main.c` |
 | Outbound WS frame cap | 66,048 bytes | `WS_OUT_CAP` |

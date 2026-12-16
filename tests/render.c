@@ -8,7 +8,7 @@ static int count, images;
 #define C2D_DrawCircleSolid(...) (++count, C2D_DrawCircleSolid(__VA_ARGS__))
 #include "source/ui.c"
 int main(void) {
-    char lines[MAX_WRAP][WRAP_LINE_BYTES], data[6000] = {0};
+    char data[6000] = {0};
     ui_state_t st;
     ui_init();
     for(int i=0;i<72;i++) strcat(data, "X\n");
@@ -16,6 +16,10 @@ int main(void) {
     line_index idx={0};
     index_lines(&idx,F_BODY,data,232);
     int failures=idx.count!=73 || strcmp(data+idx.offset[72],"END");
+    int accents=find_glyph(F_BODY,0xE9)!=find_glyph(F_BODY,'?') &&
+                find_glyph(F_HEAD,0xF1)!=find_glyph(F_HEAD,'?');
+    printf("%s accented Latin letters in chat and reader\n",accents?"PASS":"FAIL");
+    failures+=!accents;
     int n;
     printf("%s last line of a 73-line message remains visible\n", failures?"FAIL":"PASS");
     for(int rot=0;rot<3;rot++) {
