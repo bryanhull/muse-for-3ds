@@ -16,6 +16,7 @@
 #include "ui.h"
 #include "ui_atlas.h"
 #include "ui_logo.h"
+#include "qrcode.h"
 #include "muse_link.h"
 
 
@@ -1549,20 +1550,147 @@ static void draw_top_header(const ui_state_t *st, unsigned now_ms)
     draw_status_pill(st, now_ms);
 }
 
+static const char *setup_titles[] = {"Pair with Muse","Connect over LAN","Use SD card"};
+static const char *setup_hints[] = {"Muse app + Linux helper","Encrypted session transfer","Read a file from /muse/"};
+
+static void setup_qr(const setup_view *v)
+{
+    // Version 4-M holds 62 bytes. Retain four blank modules on every side.
+    static QRCode qr;
+    static uint8_t modules[160];
+    static char last[64];
+    if (!v) {
+        memset(last,0,sizeof last);
+        memset(modules,0,sizeof modules);
+        return;
+    }
+    if (strlen(v->qr)<32) return;
+    if (strcmp(last,v->qr)) {
+        if (qrcode_initText(&qr,modules,4,ECC_MEDIUM,v->qr)) return;
+        strcpy(last,v->qr);
+    }
+    int left=ui_portrait()?17:8, top=ui_portrait()?22:17;
+    rect(left,top,205,205,COL_SURFACE);
+    for (int y=0;y<qr.size;y++) {
+        for (int x=0;x<qr.size;) {
+            if (!qrcode_getModule(&qr,x,y)) { x++; continue; }
+            int start=x++;
+            while (x<qr.size && qrcode_getModule(&qr,x,y)) x++;
+            rect(left+(4+start)*5,top+(4+y)*5,(x-start)*5,5,COL_INK);
+        }
+    }
+    float mid=ui_portrait()?120:302, y=ui_portrait()?238:47;
+    text_centered(F_HEAD,mid,y,COL_INK,1,"Scan in helper");
+    text_centered(F_SMALL,mid,y+29,COL_DIM,1,"Or enter this IP and key");
+    text_centered(F_BOLD,mid,y+50,COL_ACCENT_DEEP,1,v->ip);
+    char part[17];
+    for (int i=0;i<2;i++) {
+        snprintf(part,sizeof part,"%.16s",v->qr+strlen(v->qr)-32+16*i);
+        text_centered(F_BOLD,mid,y+76+i*18,COL_INK,1,part);
+    }
+    char timeout[48];
+    snprintf(timeout,sizeof timeout,"Private   •   %u:%02u left",v->seconds/60,v->seconds%60);
+    text_centered(F_SMALL,mid,y+127,COL_DIM,1,timeout);
+}
+
 static void draw_top_signin(const ui_state_t *st,unsigned now_ms)
 {
     (void)now_ms;
-    float x=top_w()/2, y=ui_portrait()?152:90;
-    text_centered(F_HEAD,x,y,COL_TEXT,1,"Sign in with your SD card");
-    text_centered(F_BODY,x,y+30,COL_DIM,1,"Save your Muse session in");
-    text_centered(F_BOLD,x,y+51,COL_ACCENT,1,"/muse/cookie.txt");
-    text_centered(F_BODY,x,y+74,COL_DIM,1,"or once.txt for one session.");
-    text_centered(F_SMALL,x,y+98,COL_DIM,1,"See README for setup. Keep files private.");
+    const setup_view *v=&st->setup;
+    float x=top_w()/2, y=ui_portrait()?158:94;
+    if (v->screen==SETUP_CONFIRM) {
+        text_centered(F_HEAD,x,y,COL_INK,1,"Check both screens");
+        text_centered(F_TITLE,x,y+33,COL_ACCENT_DEEP,1,v->code);
+        text_centered(F_BODY,x,y+76,COL_TEXT,1,"Do the six digits match?");
+        char countdown[40];
+        snprintf(countdown,sizeof countdown,"Expires in %u seconds",v->seconds);
+        text_centered(F_SMALL,x,y+103,COL_DIM,1,countdown);
+        return;
+    }
+    if (v->screen==SETUP_CARD) {
+        text_centered(F_HEAD,x,y,COL_INK,1,"SD card setup");
+        text_centered(F_BODY,x,y+32,COL_DIM,1,"Save your session value in");
+        text_centered(F_BOLD,x,y+57,COL_ACCENT_DEEP,1,"/muse/once.txt");
+        text_centered(F_SMALL,x,y+80,COL_DIM,1,"Use cookie.txt to stay signed in.");
+    } else {
+        text_centered(F_TITLE,x,y,COL_INK,1,"Welcome to Muse");
+        const char *desc[][2]={
+            {"Approve in the Muse app","using a Linux Bluetooth helper."},
+            {"Send your session securely","from the companion on Wi-Fi."},
+            {"Load a saved Muse session","from your SD card."}
+        };
+        text_centered(F_BODY,x,y+41,COL_TEXT,1,desc[v->option][0]);
+        text_centered(F_BODY,x,y+62,COL_TEXT,1,desc[v->option][1]);
+        if (!*st->error) text_centered(F_SMALL,x,y+99,COL_DIM,1,"Choose a method below");
+    }
     if (*st->error) {
         char line[128];
         fit_text(F_SMALL,st->error,top_w()-12,line,sizeof line);
-        text_centered(F_SMALL,x,y+119,COL_RED,1,line);
+        text_centered(F_SMALL,x,y+111,COL_RED,1,line);
     }
+}
+
+static float setup_y(void) { return (bot_h()-240)/2; }
+
+static void draw_setup_menu(const setup_view *v)
+{
+    float w=bot_w(), x=w/2, y=setup_y();
+    if (v->screen==SETUP_MENU) {
+        text_draw(F_HEAD,16,y+7,COL_INK,1,"Sign in");
+        for (int i=0;i<3;i++) {
+            float top=y+38+i*57;
+            int selected=v->option==i;
+            rrect(12,top,w-24,51,12,selected ? COL_ACCENT_DEEP : COL_SURFACE);
+            text_draw(F_BOLD,26,top+7,selected?COL_SURFACE:COL_INK,1,setup_titles[i]);
+            text_draw(F_SMALL,26,top+27,selected?COL_SURFACE:COL_DIM,1,setup_hints[i]);
+            text_draw(F_HEAD,w-40,top+14,selected?COL_SURFACE:COL_ACCENT_DEEP,1,"→");
+        }
+        text_centered(F_SMALL,x,y+217,COL_DIM,1,"Tap a method or press A");
+        return;
+    }
+    text_centered(F_HEAD,x,y+13,COL_INK,1,setup_titles[v->option]);
+    if (v->screen==SETUP_WAIT) {
+        const char *steps[2][4]={
+            {"Run companion.py pair on Linux.","Approve in Muse > Devices.","Scan above with the helper","or enter the IP and key."},
+            {"Open companion.html or run","companion.py lan on your device.","Scan or enter the IP and key.","Send your own session value."}
+        };
+        for (int i=0;i<4;i++)
+            text_centered(F_BOLD,x,y+50+i*23,COL_TEXT,1,steps[v->option][i]);
+        text_centered(F_SMALL,x,y+156,COL_DIM,1,"Use the same private Wi-Fi.");
+    } else {
+        int card=v->screen==SETUP_CARD;
+        int lan=v->option==SETUP_LAN;
+        text_centered(F_BODY,x,y+51,COL_TEXT,1,card?"Keep the SD card private.":
+                      lan?"Choose how long to sign in.":"Save pairing on this SD card?");
+        text_centered(F_SMALL,x,y+75,COL_DIM,1,card?"Check the file before continuing.":
+                      "Only accept if the codes match.");
+        rrect(16,y+102,w-32,37,12,COL_ACCENT_DEEP);
+        text_centered(F_BOLD,x,y+112,COL_SURFACE,1,card?"A   Check SD card":
+                      lan?"A   This launch only":"A   Save and connect");
+        if (lan) {
+            rrect(16,y+146,w-32,34,12,COL_SURFACE);
+            text_centered(F_BOLD,x,y+154,COL_ACCENT_DEEP,1,"X   Save on SD card");
+        }
+    }
+    rrect(16,y+189,w-32,36,12,COL_SURFACE2);
+    text_centered(F_BOLD,x,y+198,COL_INK,1,"B   Back");
+}
+
+// Return a menu index or an action. Ignore touches outside a rendered target.
+int ui_setup_tap(const setup_view *v,int px,int py)
+{
+    int x=s_rot==ROT_CW?239-py:s_rot==ROT_CCW?py:px;
+    int y=(s_rot==ROT_CW?px:s_rot==ROT_CCW?319-px:py)-(int)setup_y();
+    int inset=v->screen==SETUP_MENU?12:16;
+    if (x<inset || x>=bot_w()-inset) return -1;
+    if (v->screen==SETUP_MENU) {
+        for (int i=0;i<3;i++) if (y>=38+57*i && y<89+57*i) return i;
+    } else {
+        if (y>=189 && y<225) return 3;
+        if (v->screen!=SETUP_WAIT && y>=102 && y<139) return 4;
+        if (v->screen==SETUP_CONFIRM && v->option==SETUP_LAN && y>=146 && y<180) return 5;
+    }
+    return -1;
 }
 
 static void draw_top_home(const ui_state_t *st, unsigned now_ms)
@@ -1634,6 +1762,8 @@ static void draw_top(const ui_state_t *st, unsigned now_ms)
     vgradient(0, 0, top_w(), top_h(), COL_BG_TOP, COL_BG_TOP2);
 
     if (reading[0] && !st->signin_active) { draw_reader(); return; }
+    if (st->signin_active && st->setup.screen==SETUP_WAIT) { setup_qr(&st->setup); return; }
+    setup_qr(NULL); // Discard cached modules and key as soon as setup closes.
     draw_top_header(st, now_ms);
     if (st->signin_active)
         draw_top_signin(st, now_ms);
@@ -2082,6 +2212,7 @@ static void draw_bottom(const ui_state_t *st, unsigned now_ms)
     C2D_TargetClear(s_bottom, COL_BG_BOT);
     C2D_SceneBegin(s_bottom);
     apply_view(BOT_W, BOT_H);
+    if (st->signin_active) { draw_setup_menu(&st->setup); return; }
     if (s_picker_open) {
         // Full-bottom sheet: draw only the picker so the chat underneath can't
         // bleed through (its text sits at a higher z than solid fills).

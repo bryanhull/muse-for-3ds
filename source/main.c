@@ -1,7 +1,7 @@
 // muse-for-3ds - Meta Muse chat client + gadget for the Nintendo 3DS.
 //
 // Flow:
-//   sign in    -> SD credential, verified HTTPS, gateway and subscription
+//   sign in    -> gadget, encrypted LAN or SD credential, verified HTTPS, gateway and subscription
 //   chat       -> A opens the software keyboard, /chat/stream sends the text,
 //                 replies stream back over /chat/subscribe
 //   voice      -> hold L or R to record the mic, release to send a voice note
@@ -381,6 +381,7 @@ static void clear_account_ui(void)
 
 static void forget_account(void)
 {
+    setup_stop(&g_ui.setup);
     clear_account_ui();
     int failed = muse_forget();
     if (avatar_forget()) failed = 1;
@@ -443,7 +444,7 @@ static void try_connect(void)
     } else {
         if (rc == MUSE_AUTH_REJECTED) {
             forget_account();
-            if (!g_ui.error[0]) snprintf(g_ui.error,sizeof(g_ui.error),"Sign-in expired. Replace SD cookie.");
+            if (!g_ui.error[0]) snprintf(g_ui.error,sizeof(g_ui.error),"Access expired. Sign in again.");
             return;
         }
         reconnect_later();
@@ -451,6 +452,55 @@ static void try_connect(void)
         filelog("connect failed: %s", g_ui.error);
         on_log("connect failed");
     }
+}
+
+static void setup_input(u32 down, uint32_t now)
+{
+    setup_view *v=&g_ui.setup;
+    if (down & KEY_B) {
+        setup_stop(v);
+        g_ui.error[0]=0;
+        return;
+    }
+    int event=setup_poll(v,now);
+    if (event) {
+        if (event<0) snprintf(g_ui.error,sizeof g_ui.error,"Setup expired. Try again.");
+        return; // A held during receipt cannot authorize the new packet.
+    }
+    if (down & KEY_TOUCH) {
+        touchPosition tp;
+        hidTouchRead(&tp);
+        int tap=ui_setup_tap(v,tp.px,tp.py);
+        if (tap==3) { setup_stop(v); g_ui.error[0]=0; return; }
+        if (tap==4) down|=KEY_A;
+        if (tap==5) down|=KEY_X;
+        if (tap>=0 && tap<3) { v->option=tap; down|=KEY_A; }
+    }
+    if (v->screen==SETUP_MENU) {
+        if (down & (KEY_DOWN|KEY_CPAD_DOWN)) v->option=(v->option+1)%3;
+        if (down & (KEY_UP|KEY_CPAD_UP)) v->option=(v->option+2)%3;
+        if (!(down&KEY_A)) return;
+        g_ui.error[0]=0;
+        if (v->option==SETUP_SD) v->screen=SETUP_CARD;
+        else if (setup_start(v,now))
+            snprintf(g_ui.error,sizeof g_ui.error,"Setup failed. Check private Wi-Fi.");
+        return;
+    }
+    if (v->screen==SETUP_WAIT || !(down&(KEY_A|KEY_X))) return;
+    if (v->screen==SETUP_CONFIRM) {
+        if (v->option!=SETUP_LAN && !(down&KEY_A)) return;
+        if (setup_accept(v,!!(down&KEY_X))) {
+            snprintf(g_ui.error,sizeof g_ui.error,"Setup failed. Check data and SD card.");
+            return;
+        }
+    } else if (muse_has_credentials()!=1) {
+        snprintf(g_ui.error,sizeof g_ui.error,"No valid session file found.");
+        return;
+    }
+    setup_stop(v);
+    retry_count=0;
+    g_ui.signin_active=0;
+    try_connect();
 }
 
 // ---------------------------------------------------------------------------
@@ -512,8 +562,13 @@ int main(int argc, char **argv)
 
     aptHook(&hook,lifecycle,NULL);
     g_ui.have_cookie = muse_has_credentials();
-    if (g_ui.have_cookie) try_connect();
-    else g_ui.signin_active = 1;
+    if (g_ui.have_cookie==1) try_connect();
+    else {
+        if (g_ui.have_cookie<0)
+            snprintf(g_ui.error,sizeof g_ui.error,"Bad pairing file. Y forgets it.");
+        g_ui.have_cookie=0;
+        g_ui.signin_active=1;
+    }
 
     while (aptMainLoop()) {
         hidScanInput();
@@ -525,6 +580,7 @@ int main(int argc, char **argv)
             break;
         if (sleeping || wake_pending) {
             sleeping = wake_pending = 0;
+            setup_stop(&g_ui.setup);
             speech_stop();
             if (g_ui.connected || connecting) {
                 connecting = 0;
@@ -552,6 +608,12 @@ int main(int argc, char **argv)
         // auto-rotate. Holding the console sideways puts L/R under the thumbs
         // for push-to-talk.
         rotation_step(down);
+        if (g_ui.signin_active) {
+            setup_input(down,net_now_ms());
+            ui_draw(&g_ui,net_now_ms());
+            continue;
+        }
+
 
         // Chat scrolling: D-pad / Circle Pad / C-Stick (holding repeats) and
         // drag or tap the "Newest" chip on the touch screen. While the chat
@@ -617,10 +679,10 @@ int main(int argc, char **argv)
         if (!g_ui.connected) {
             if ((down & (KEY_A|KEY_X)) || tap_input ||
                 (retry_count && retry_count < 4 && (int32_t)(now-next_retry)>=0)) {
-                if (!muse_has_credentials()) {
+                if (muse_has_credentials()!=1) {
                     g_ui.signin_active = 1;
                     retry_count = 0;
-                    snprintf(g_ui.error,sizeof(g_ui.error),"No valid SD credential found.");
+                    snprintf(g_ui.error,sizeof(g_ui.error),"Check credentials. Y forgets pairing.");
                 } else {
                     g_ui.signin_active = 0;
                     if ((down & (KEY_A|KEY_X)) || tap_input) retry_count = 0;
@@ -744,6 +806,7 @@ int main(int argc, char **argv)
 
     aptUnhook(&hook);
 cleanup:
+    setup_stop(&g_ui.setup);
     speech_stop();
     muse_forget_memory();
     net_exit();

@@ -16,10 +16,10 @@ include $(DEVKITARM)/3ds_rules
 #---------------------------------------------------------------------------------
 TARGET		:=	muse
 BUILD		:=	build
-SOURCES		:=	source third_party/cjson third_party/mbedtls/library \
+SOURCES		:=	source third_party/qrcode/src third_party/cjson third_party/mbedtls/library \
 			third_party/noise_core/src
 DATA		:=	data
-INCLUDES	:=	include third_party/cjson third_party/mbedtls/include \
+INCLUDES	:=	include third_party/qrcode/src third_party/cjson third_party/mbedtls/include \
 			third_party/noise_core/include third_party/stb
 GRAPHICS	:=	gfx
 GFXBUILD	:=	$(BUILD)

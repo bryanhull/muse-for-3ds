@@ -2,6 +2,7 @@
 #define MUSE_UI_H
 
 #include "muse_link.h"
+#include "setup.h"
 #include <stddef.h>
 #include <stdint.h>
 
@@ -13,13 +14,14 @@ typedef struct {
     int have_cookie;
     char error[200];
     char last_log[96];
-    char signin_url[80];    // e.g. "http://192.168.86.15:8080/"
+    setup_view setup;
     int recording;          // 1 while L/R is held and the mic is sampling
     float record_level;     // 0..1 recent mic level (for the meter)
     unsigned record_ms;     // how long the current recording has run
     int autorotate;         // 1 when the motion sensor drives the rotation
 } ui_state_t;
 
+int ui_setup_tap(const setup_view *view,int px,int py);
 void ui_forget(void);
 void ui_revision(const char *text,int from_last);
 void ui_choices(const muse_choices_t *choices);

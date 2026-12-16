@@ -440,7 +440,6 @@ static void begin_state(ui_state_t *st, int status, const char *detail, int conn
     st->connected = connected;
     st->signin_active = signin;
     st->have_cookie = have_cookie;
-    snprintf(st->signin_url, sizeof(st->signin_url), "http://192.168.1.42:8080/");
     ui_history_clear();
     ui_stream_reset();
 }
@@ -482,6 +481,26 @@ int main(int argc, char **argv)
     render("signin", &st, 1000);
     render_rot("signin_cw", &st, 1000, 1);
     render_rot("signin_ccw", &st, 1000, 2);
+    st.setup.screen=SETUP_WAIT;
+    st.setup.seconds=600;
+    strcpy(st.setup.ip,"192.168.1.42");
+    // Non-production fixture for testing QR readability.
+    strcpy(st.setup.qr,"M3:P:192.168.1.42:00112233445566778899AABBCCDDEEFF");
+    render("pair",&st,1000);
+    render_rot("pair_cw",&st,1000,1);
+    render_rot("pair_ccw",&st,1000,2);
+    st.setup.option=SETUP_LAN;
+    st.setup.qr[3]='L';
+    render("lan",&st,1000);
+    st.setup.screen=SETUP_CONFIRM;
+    strcpy(st.setup.code,"482917");
+    st.setup.seconds=55;
+    render("confirm",&st,1000);
+    render_rot("confirm_ccw",&st,1000,2);
+    st.setup.option=SETUP_SD;
+    st.setup.screen=SETUP_CARD;
+    render("sd",&st,1000);
+
 
     // 2. home, connected and idle
     begin_state(&st, MUSE_STATUS_READY, "online", 1, 0, 1);

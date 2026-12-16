@@ -19,8 +19,8 @@ if command -v cygpath >/dev/null; then
 fi
 
 python -m ziglang cc -std=gnu11 -O2 \
-  -I stub_include -I "$ROOT/include" \
-  "$ROOT/source/ui.c" preview.c \
+  -I "$ROOT/third_party/qrcode/src" -I stub_include -I "$ROOT/include" \
+  "$ROOT/source/ui.c" preview.c "$ROOT/third_party/qrcode/src/qrcode.c" \
   -o preview.exe -lm
 
 out="${2:-out}"
