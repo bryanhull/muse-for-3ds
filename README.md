@@ -298,7 +298,11 @@ stays crisp at every size and can blink, bob and wave. Its colours were sampled
 from Meta's official Jolly renders: fur `#F4EAD9`, fur shadow `#E3D3BB`, hood
 rim `#E9DAC4`, face `#F8E8DC`, cheeks `#F2B3AD`, eyes `#1C1614`.
 
-`resources/icon.png` and `banner.png` still use the earlier dark-blue styling.
+`resources/icon.png` (the home-menu / Azahar icon) is drawn by `tools/make-art.py`
+from the same Jolly design: a cream furry hood with a rounded face, glossy bead
+eyes, rosy cheeks, a tiny smile and stubby arms, on the dark app tile. The
+`banner.png` strip shown by the 3DS home menu still uses the earlier dark-blue
+orb styling.
 The LAN sign-in page (`source/signin_server.c`) mirrors the light theme: `#FAFAFA`
 canvas, white rounded cards with soft shadows, `#0064D4` button, `#0E0F11` text.
 
@@ -314,7 +318,7 @@ third_party/ mbedtls cjson qrcode noise_core
 resources/ icon.png banner.png banner.wav muse-logo.svg (official Muse mark)
 tools/    make-font.py  (glyph atlas -> include/ui_atlas.h)
           make-logo.py  (Muse squiggle mark -> include/ui_logo.h)
-          make-art.py   (Muse-branded icon/banner -> resources/)
+          make-art.py   (Jolly icon + banner -> resources/)
           make-screenshots.py (README shots -> docs/screenshots/)
           ui_preview/   (host-side preview of source/ui.c, see below)
 docs/     screenshots/  (README hero + feature shots)
