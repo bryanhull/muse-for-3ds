@@ -122,6 +122,219 @@ static unsigned s_rec_ms;
 static char s_toast[64];
 static unsigned s_toast_until;
 
+// ---------------------------------------------------------------------------
+// side chats / chat picker
+// ---------------------------------------------------------------------------
+
+#define PICK_HEADER_H 34.0f
+#define PICK_FOOTER_H 20.0f
+#define PICK_ROW_H 32.0f
+#define PICK_ROW_GAP 4.0f
+#define PICK_PITCH (PICK_ROW_H + PICK_ROW_GAP)
+#define PICK_PADX 10.0f
+#define PICK_TOP_PAD 2.0f
+
+// Active chat (mirrors the link layer's state; shown in the header and chip).
+static char s_chat_id[MUSE_CHAT_ID_MAX];
+static char s_chat_title[96] = "Main chat";
+static int s_chat_is_side;
+static int s_chat_is_new;
+static int s_chat_loading; // history replay in flight
+
+// Cached rows for the picker sheet.
+static ui_chat_item_t s_chats[UI_MAX_CHATS];
+static int s_chat_n;
+static int s_chat_sel;
+static float s_chat_scroll;
+static int s_chat_list_loading;
+static int s_chat_list_ok = 1;
+
+static int s_picker_open;
+static ui_chat_item_t s_picker_choice;
+static int s_picker_has_choice;
+static int s_pick_repeat_dir;
+static unsigned s_pick_repeat_at;
+static int s_pick_touch_on;
+static int s_pick_touch_moved;
+static float s_pick_touch_y0;
+static float s_pick_touch_x; // last touch position (release reports 0,0)
+static float s_pick_touch_y;
+static float s_pick_touch_scroll0;
+
+static float picker_list_y(void)
+{
+    return PICK_HEADER_H + PICK_TOP_PAD;
+}
+
+static float picker_view_h(void)
+{
+    return bot_h() - PICK_FOOTER_H - picker_list_y();
+}
+
+static float picker_max_scroll(void)
+{
+    float content = (float)s_chat_n * PICK_PITCH;
+    float view = picker_view_h();
+    float ms = content - view + 2.0f;
+    return ms > 0.0f ? ms : 0.0f;
+}
+
+static void picker_ensure_visible(void)
+{
+    if (s_chat_n <= 0) {
+        s_chat_scroll = 0;
+        return;
+    }
+    float row_top = (float)s_chat_sel * PICK_PITCH;
+    float row_bot = row_top + PICK_ROW_H;
+    float view = picker_view_h();
+    if (row_top - s_chat_scroll < 0.0f)
+        s_chat_scroll = row_top;
+    if (row_bot - s_chat_scroll > view - 2.0f)
+        s_chat_scroll = row_bot - view + 2.0f;
+    float ms = picker_max_scroll();
+    if (s_chat_scroll < 0.0f)
+        s_chat_scroll = 0.0f;
+    if (s_chat_scroll > ms)
+        s_chat_scroll = ms;
+}
+
+void ui_chat_set_active(const char *id, const char *title, int is_side, int is_new)
+{
+    snprintf(s_chat_id, sizeof(s_chat_id), "%s", id ? id : "");
+    if (is_side)
+        snprintf(s_chat_title, sizeof(s_chat_title), "%s",
+                 (title && title[0]) ? title : "Side chat");
+    else
+        snprintf(s_chat_title, sizeof(s_chat_title), "%s", "Main chat");
+    s_chat_is_side = is_side ? 1 : 0;
+    s_chat_is_new = is_new ? 1 : 0;
+
+    // Keep the cached picker rows in sync with the active chat.
+    for (int i = 0; i < s_chat_n; i++) {
+        ui_chat_item_t *it = &s_chats[i];
+        if (it->is_new)
+            it->is_current = 0;
+        else if (it->is_main)
+            it->is_current = !s_chat_is_side;
+        else
+            it->is_current = s_chat_is_side && strcmp(it->id, s_chat_id) == 0;
+    }
+}
+
+void ui_chat_set_loading(int loading)
+{
+    s_chat_loading = loading ? 1 : 0;
+}
+
+void ui_chats_set(const ui_chat_item_t *items, int count, int loading, int ok)
+{
+    int was_empty = (s_chat_n == 0);
+    char keep_id[MUSE_CHAT_ID_MAX];
+    keep_id[0] = '\0';
+    int keep_idx = s_chat_sel;
+    int keep_main = 0;
+    int keep_new = 0;
+    if (s_chat_n > 0 && s_chat_sel >= 0 && s_chat_sel < s_chat_n) {
+        ui_chat_item_t *cur = &s_chats[s_chat_sel];
+        snprintf(keep_id, sizeof(keep_id), "%s", cur->id);
+        keep_main = cur->is_main;
+        keep_new = cur->is_new;
+    }
+
+    if (count < 0)
+        count = 0;
+    if (count > UI_MAX_CHATS)
+        count = UI_MAX_CHATS;
+    s_chat_n = count;
+    for (int i = 0; i < count; i++)
+        s_chats[i] = items[i];
+    s_chat_list_loading = loading ? 1 : 0;
+    s_chat_list_ok = ok ? 1 : 0;
+
+    // Keep the selection on the same row across refreshes.
+    int sel = -1;
+    for (int i = 0; i < s_chat_n && sel < 0; i++) {
+        if (keep_new && s_chats[i].is_new)
+            sel = i;
+        else if (!keep_new && keep_main && s_chats[i].is_main)
+            sel = i;
+        else if (!keep_new && !keep_main && keep_id[0] && strcmp(s_chats[i].id, keep_id) == 0)
+            sel = i;
+    }
+    if (sel < 0 && was_empty) {
+        // First load after opening the sheet: land on the active chat.
+        for (int i = 0; i < s_chat_n && sel < 0; i++) {
+            if (s_chats[i].is_current)
+                sel = i;
+        }
+    }
+    if (sel < 0)
+        sel = keep_idx;
+    if (sel < 0)
+        sel = 0;
+    if (sel >= s_chat_n)
+        sel = s_chat_n > 0 ? s_chat_n - 1 : 0;
+    s_chat_sel = sel;
+    picker_ensure_visible();
+}
+
+void ui_chat_picker_open(void)
+{
+    s_picker_open = 1;
+    s_picker_has_choice = 0;
+    s_pick_repeat_dir = 0;
+    s_pick_touch_on = 0;
+    int sel = -1;
+    for (int i = 0; i < s_chat_n; i++) {
+        if (s_chats[i].is_current) {
+            sel = i;
+            break;
+        }
+    }
+    if (sel >= 0)
+        s_chat_sel = sel;
+    if (s_chat_sel >= s_chat_n)
+        s_chat_sel = s_chat_n > 0 ? s_chat_n - 1 : 0;
+    if (s_chat_sel < 0)
+        s_chat_sel = 0;
+    s_chat_scroll = 0;
+    picker_ensure_visible();
+}
+
+void ui_chat_picker_close(void)
+{
+    s_picker_open = 0;
+    s_pick_repeat_dir = 0;
+    s_pick_touch_on = 0;
+}
+
+int ui_chat_picker_is_open(void)
+{
+    return s_picker_open;
+}
+
+int ui_chat_picker_take(ui_chat_item_t *out)
+{
+    if (!s_picker_has_choice)
+        return 0;
+    if (out)
+        *out = s_picker_choice;
+    s_picker_has_choice = 0;
+    return 1;
+}
+
+static void picker_choose(void)
+{
+    if (s_chat_sel < 0 || s_chat_sel >= s_chat_n)
+        return;
+    s_picker_choice = s_chats[s_chat_sel];
+    s_picker_has_choice = 1;
+    s_picker_open = 0;
+    s_pick_repeat_dir = 0;
+    s_pick_touch_on = 0;
+}
+
 void ui_history_push(int role, const char *text)
 {
     if (s_hist_n == MAX_HIST) {
@@ -204,16 +417,22 @@ static u32 col_lerp(u32 a, u32 b, float t)
     return C2D_Color32((u8)r, (u8)g, (u8)bl, 255);
 }
 
+// Depth layer for the primitives below. On the 3DS, citro2d's depth test lets
+// higher z win regardless of draw order, and text sits at z + 0.5 above solid
+// fills, so overlays that must hide earlier text (chips, scrim, toast) raise
+// this layer before drawing.
+static float s_z = 0.0f;
+
 static void rect(float x, float y, float w, float h, u32 color)
 {
     if (w > 0 && h > 0)
-        C2D_DrawRectSolid(x, y, 0.0f, w, h, color);
+        C2D_DrawRectSolid(x, y, s_z, w, h, color);
 }
 
 static void circle(float cx, float cy, float r, u32 color)
 {
     if (r > 0.2f)
-        C2D_DrawCircleSolid(cx, cy, 0.0f, r, color);
+        C2D_DrawCircleSolid(cx, cy, s_z, r, color);
 }
 
 // Soft radial glow built from stacked translucent discs so the falloff has no
@@ -354,7 +573,7 @@ static float text_draw(int font, float x, float y, u32 color, float alpha, const
             C2D_Image img = {&s_tex, &s_sub[gi]};
             C2D_ImageTint tint;
             C2D_PlainImageTint(&tint, tint_color, 1.0f);
-            C2D_DrawImageAt(img, pen + g->xoff, y + g->yoff, 0.5f, &tint, 1.0f, 1.0f);
+            C2D_DrawImageAt(img, pen + g->xoff, y + g->yoff, s_z + 0.5f, &tint, 1.0f, 1.0f);
         }
         pen += g->adv / 16.0f;
     }
@@ -365,6 +584,42 @@ static void text_centered(int font, float cx, float y, u32 color, float alpha, c
 {
     float w = text_w(font, text);
     text_draw(font, cx - w / 2, y, color, alpha, text);
+}
+
+// Fit text into maxw, appending an ellipsis when it has to be cut. Returns the
+// width of the fitted string (out receives the fitted UTF-8 text).
+static float fit_text(int font, const char *text, float maxw, char *out, size_t outsz)
+{
+    if (!text)
+        text = "";
+    float full = text_w(font, text);
+    if (full <= maxw || outsz < 8) {
+        snprintf(out, outsz, "%s", text);
+        return full;
+    }
+    static const char ELL[] = "\xE2\x80\xA6";
+    float ew = text_w(font, ELL);
+    const char *p = text;
+    float w = 0;
+    size_t o = 0;
+    while (*p) {
+        const char *q = p;
+        u32 cp = utf8_next(&q);
+        float cw = ui_glyphs[find_glyph(font, cp)].adv / 16.0f;
+        if (w + cw + ew > maxw)
+            break;
+        size_t len = (size_t)(q - p);
+        if (o + len + 3 + 1 > outsz)
+            break;
+        memcpy(out + o, p, len);
+        o += len;
+        w += cw;
+        p = q;
+    }
+    memcpy(out + o, ELL, 3);
+    o += 3;
+    out[o] = '\0';
+    return w + ew;
 }
 
 static float font_lh(int font)
@@ -738,31 +993,44 @@ static void draw_jolly_face(float cx, float cy, float r, unsigned now_ms)
     jolly_smile(cx, cy + r * 0.185f, r * 0.150f, r * 0.095f, r * 0.046f, COL_JOLLY_EYE);
 }
 
+static const char *status_pill_label(const ui_state_t *st)
+{
+    if (st->recording)
+        return "Listening";
+    if (st->signin_active)
+        return "Sign in";
+    if (st->connected && st->status == MUSE_STATUS_THINKING)
+        return "Thinking";
+    if (st->connected)
+        return "Online";
+    if (st->status == MUSE_STATUS_CONNECTING || st->status == MUSE_STATUS_SIGNING_IN)
+        return "Connecting";
+    return "Offline";
+}
+
+static float status_pill_width(const ui_state_t *st)
+{
+    return text_w(F_BOLD, status_pill_label(st)) + 34.0f;
+}
+
 static void draw_status_pill(const ui_state_t *st, unsigned now_ms)
 {
-    const char *label;
+    const char *label = status_pill_label(st);
     u32 dot;
     if (st->recording) {
-        label = "Listening";
         dot = COL_RED;
     } else if (st->signin_active) {
-        label = "Sign in";
         dot = COL_ACCENT;
     } else if (st->connected && st->status == MUSE_STATUS_THINKING) {
-        label = "Thinking";
         dot = COL_AMBER;
     } else if (st->connected) {
-        label = "Online";
         dot = COL_GREEN;
     } else if (st->status == MUSE_STATUS_CONNECTING || st->status == MUSE_STATUS_SIGNING_IN) {
-        label = "Connecting";
         dot = COL_ACCENT;
     } else {
-        label = "Offline";
         dot = COL_RED;
     }
-    float tw = text_w(F_BOLD, label);
-    float w = tw + 34, h = 30;
+    float w = status_pill_width(st), h = 30;
     float x = top_w() - (ui_portrait() ? 10.0f : 14.0f) - w;
     float y = ui_portrait() ? 12.0f : 15.0f;
     soft_shadow(x, y, w, h, 15);
@@ -791,12 +1059,44 @@ static const char *status_subtitle(const ui_state_t *st)
     return "offline";
 }
 
+static const char *side_subtitle(const ui_state_t *st)
+{
+    if (st->recording)
+        return "listening\xE2\x80\xA6";
+    if (st->signin_active)
+        return "side chat";
+    if (st->connected && st->status == MUSE_STATUS_THINKING)
+        return "is responding\xE2\x80\xA6";
+    if (st->connected)
+        return "side chat";
+    return status_subtitle(st);
+}
+
 static void draw_top_header(const ui_state_t *st, unsigned now_ms)
 {
-    const char *sub = status_subtitle(st);
+    int side = s_chat_is_side;
+    const char *sub = side ? side_subtitle(st) : status_subtitle(st);
     float W = top_w();
-    float mw = text_w(F_HEAD, "Muse");
+    // Side chat titles share the card with the logo/status pills, so cap the
+    // title width and ellipsize; "Muse" always fits untouched.
+    float max_tw;
+    if (ui_portrait()) {
+        max_tw = W - 16.0f - 60.0f;
+    } else {
+        // Landscape: the centred card must stop short of the status pill.
+        float pill_w = status_pill_width(st);
+        float card_max = 2.0f * ((W - 14.0f - pill_w - 6.0f) - W / 2.0f);
+        if (card_max < 110.0f)
+            card_max = 110.0f;
+        if (card_max > W - 16.0f)
+            card_max = W - 16.0f;
+        max_tw = card_max - 60.0f;
+    }
+    char title_buf[128];
+    const char *raw_title = side ? s_chat_title : "Muse";
+    float mw = fit_text(F_HEAD, raw_title, max_tw, title_buf, sizeof(title_buf));
     float sw = text_w(F_SMALL, sub);
+    u32 sub_col = (side && st->connected) ? COL_ACCENT_DEEP : COL_DIM;
     // +60 keeps the subtitle clear of the rounded bottom corners.
     float w = (sw > mw ? sw : mw) + 60;
     if (w < 110)
@@ -814,8 +1114,8 @@ static void draw_top_header(const ui_state_t *st, unsigned now_ms)
         soft_shadow(x, y, w, h, 18);
         rrect(x, y, w, h, 18, COL_SURFACE);
         draw_jolly_face(W / 2, 50, 15, now_ms);
-        text_centered(F_HEAD, W / 2, 63, COL_TEXT, 1.0f, "Muse");
-        text_centered(F_SMALL, W / 2, 86, COL_DIM, 1.0f, sub);
+        text_centered(F_HEAD, W / 2, 63, COL_TEXT, 1.0f, title_buf);
+        text_centered(F_SMALL, W / 2, 86, sub_col, 1.0f, sub);
         return;
     }
 
@@ -826,8 +1126,8 @@ static void draw_top_header(const ui_state_t *st, unsigned now_ms)
     soft_shadow(x, y, w, h, 18);
     rrect(x, y, w, h, 18, COL_SURFACE);
     draw_jolly_face(W / 2, 22, 15, now_ms);
-    text_centered(F_HEAD, W / 2, 35, COL_TEXT, 1.0f, "Muse");
-    text_centered(F_SMALL, W / 2, 58, COL_DIM, 1.0f, sub);
+    text_centered(F_HEAD, W / 2, 35, COL_TEXT, 1.0f, title_buf);
+    text_centered(F_SMALL, W / 2, 58, sub_col, 1.0f, sub);
     draw_status_pill(st, now_ms);
 }
 
@@ -931,7 +1231,7 @@ static void draw_top_signin(const ui_state_t *st, unsigned now_ms)
 
 static void draw_top_home(const ui_state_t *st, unsigned now_ms)
 {
-    int thinking = st->connected && st->status == MUSE_STATUS_THINKING;
+    int thinking = st->connected && (st->status == MUSE_STATUS_THINKING || s_chat_loading);
     int active = thinking || st->recording;
     int pt = ui_portrait();
     float cx = top_w() / 2;
@@ -1190,9 +1490,12 @@ static void draw_input_bar(const ui_state_t *st, unsigned now_ms)
     text_draw(F_BODY, px + 34, py + (ph - font_lh(F_BODY)) / 2, hint_col, 1.0f, hint);
 
     if (st->connected) {
-        float tw = text_w(F_SMALL, "Hold L/R to talk");
-        text_draw(F_SMALL, px + pw - tw - 12, py + (ph - font_lh(F_SMALL)) / 2, COL_DIM2, 1.0f,
-                  "Hold L/R to talk");
+        float text_end = px + 34 + text_w(F_BODY, hint);
+        float avail = (px + pw - 12) - text_end - 8;
+        const char *long_hint = "B chats  \xE2\x80\xA2  L/R talk";
+        const char *rh = text_w(F_SMALL, long_hint) <= avail ? long_hint : "B chats";
+        float tw = text_w(F_SMALL, rh);
+        text_draw(F_SMALL, px + pw - tw - 12, py + (ph - font_lh(F_SMALL)) / 2, COL_DIM2, 1.0f, rh);
     }
 }
 
@@ -1203,13 +1506,12 @@ static void top_scrim(float h)
 {
     u32 solid = COL_BG_BOT;
     u32 clear = col_a(COL_BG_BOT, 0);
-    C2D_DrawRectangle(0, 0, 0.0f, bot_w(), h, solid, solid, clear, clear);
+    C2D_DrawRectangle(0, 0, s_z, bot_w(), h, solid, solid, clear, clear);
 }
 
 static void draw_newest_chip(unsigned now_ms)
 {
     (void)now_ms;
-    top_scrim(40.0f);
     float w = 82, h = 22;
     float x = bot_w() - w - 10, y = 8;
     soft_shadow(x, y, w, h, 11);
@@ -1217,11 +1519,29 @@ static void draw_newest_chip(unsigned now_ms)
     text_centered(F_BOLD, x + w / 2, y + (h - font_lh(F_BOLD)) / 2 + 0.5f, COL_TEXT, 1.0f, "Newest \xE2\x96\xBC");
 }
 
+// Floating pill at the top-left of the chat naming the active side chat.
+static void draw_side_chip(void)
+{
+    float pill_max = bot_w() - 108.0f; // leave room for the "Newest" chip
+    if (pill_max < 64.0f)
+        pill_max = 64.0f;
+    float max_tw = pill_max - 30.0f;
+    char buf[128];
+    const char *raw = s_chat_is_new ? "New side chat" : s_chat_title;
+    float tw = fit_text(F_BOLD, raw, max_tw, buf, sizeof(buf));
+    float w = tw + 30.0f, h = 22.0f;
+    float x = 10.0f, y = 8.0f;
+    soft_shadow(x, y, w, h, 11);
+    rrect(x, y, w, h, 11, COL_SURFACE);
+    circle(x + 12.0f, y + h / 2, 3.2f, COL_ACCENT);
+    text_draw(F_BOLD, x + 20.0f, y + (h - font_lh(F_BOLD)) / 2 + 0.5f, COL_TEXT, 1.0f, buf);
+}
+
 static void draw_empty_state(const ui_state_t *st, unsigned now_ms)
 {
     int pt = ui_portrait();
     float cx = bot_w() / 2;
-    int thinking = st->connected && st->status == MUSE_STATUS_THINKING;
+    int thinking = st->connected && (st->status == MUSE_STATUS_THINKING || s_chat_loading);
     draw_jolly(cx, pt ? 108.0f : 87.0f, pt ? 56.0f : 48.0f, now_ms, thinking, !thinking);
 
     const char *title;
@@ -1230,6 +1550,12 @@ static void draw_empty_state(const ui_state_t *st, unsigned now_ms)
     if (st->signin_active) {
         title = "Waiting for sign-in";
         sub = "Scan the QR code on the top screen";
+    } else if (st->connected && s_chat_loading) {
+        title = "Loading chat";
+        sub = "Fetching the conversation\xE2\x80\xA6";
+    } else if (st->connected && s_chat_is_new) {
+        title = "New side chat";
+        sub = "Type a message to start it";
     } else if (st->connected) {
         title = "Say hi to Muse";
         sub = "Press A to type, hold L/R to talk";
@@ -1269,19 +1595,172 @@ static void draw_toast(unsigned now_ms)
     text_draw(F_BODY, x + 14, y + (h - font_lh(F_BODY)) / 2, col_a(COL_WHITE, a), 1.0f, s_toast);
 }
 
+// One row of the chat picker: icon badge, title (ellipsized) and a right-hand
+// marker ("Current" label, unread dot or pin dot).
+static void draw_chat_row(const ui_chat_item_t *it, float x, float y, float w, int selected)
+{
+    float h = PICK_ROW_H;
+    if (selected) {
+        soft_shadow(x, y, w, h, 16);
+        rrect(x - 1.5f, y - 1.5f, w + 3.0f, h + 3.0f, 17.5f, COL_ACCENT);
+        rrect(x, y, w, h, 16, COL_SURFACE);
+    } else {
+        rrect(x, y, w, h, 16, COL_LINE);
+        rrect(x + 1.0f, y + 1.0f, w - 2.0f, h - 2.0f, 15, COL_SURFACE);
+    }
+
+    float bcx = x + 18.0f, bcy = y + h / 2;
+    const char *label;
+    int font;
+    u32 tcol = COL_TEXT;
+    if (it->is_new) {
+        circle(bcx, bcy, 10.0f, COL_ACCENT);
+        float pw = text_w(F_BOLD, "+");
+        text_draw(F_BOLD, bcx - pw / 2, bcy - font_lh(F_BOLD) / 2 + 0.5f, COL_WHITE, 1.0f, "+");
+        label = it->title[0] ? it->title : "New side chat";
+        font = F_BOLD;
+        tcol = COL_ACCENT_DEEP;
+    } else if (it->is_main) {
+        circle(bcx, bcy, 10.0f, COL_SURFACE2);
+        float pw = text_w(F_BOLD, "M");
+        text_draw(F_BOLD, bcx - pw / 2, bcy - font_lh(F_BOLD) / 2 + 0.5f, COL_TEXT, 1.0f, "M");
+        label = it->title[0] ? it->title : "Main chat";
+        font = F_BODY;
+    } else {
+        circle(bcx, bcy, 10.0f, COL_USER);
+        // little speech-bubble glyph
+        rrect(bcx - 5.0f, bcy - 4.5f, 10.0f, 7.5f, 3.0f, COL_ACCENT_DEEP);
+        circle(bcx - 3.0f, bcy + 3.4f, 1.8f, COL_ACCENT_DEEP);
+        label = it->title[0] ? it->title : "Side chat";
+        font = F_BODY;
+    }
+
+    float right_reserve = 8.0f;
+    const char *tag = NULL;
+    if (it->is_current) {
+        tag = "Current";
+        right_reserve = text_w(F_SMALL, tag) + 12.0f;
+    } else if (it->unread > 0) {
+        right_reserve = 20.0f;
+    } else if (it->pinned) {
+        right_reserve = 18.0f;
+    }
+
+    float tx = x + 34.0f;
+    float maxw = w - 34.0f - right_reserve - 4.0f;
+    if (maxw < 24.0f)
+        maxw = 24.0f;
+    char tbuf[128];
+    fit_text(font, label, maxw, tbuf, sizeof(tbuf));
+    text_draw(font, tx, y + (h - font_lh(font)) / 2.0f, tcol, 1.0f, tbuf);
+
+    if (tag) {
+        float tw2 = text_w(F_SMALL, tag);
+        text_draw(F_SMALL, x + w - tw2 - 12.0f, y + (h - font_lh(F_SMALL)) / 2.0f, COL_ACCENT_DEEP, 1.0f, tag);
+    } else if (it->unread > 0) {
+        circle(x + w - 16.0f, y + h / 2, 4.0f, COL_ACCENT);
+    } else if (it->pinned) {
+        circle(x + w - 15.0f, y + h / 2, 3.0f, COL_AMBER);
+    }
+}
+
+// Full-bottom chat picker sheet drawn over the chat while open.
+static void draw_chat_picker(void)
+{
+    float W = bot_w(), H = bot_h();
+    float list_y = picker_list_y();
+    float view_h = picker_view_h();
+    rect(0, 0, W, H, COL_BG_BOT);
+
+    float ms = picker_max_scroll();
+    if (s_chat_scroll > ms)
+        s_chat_scroll = ms;
+    if (s_chat_scroll < 0)
+        s_chat_scroll = 0;
+
+    for (int i = 0; i < s_chat_n; i++) {
+        float ry = list_y + (float)i * PICK_PITCH - s_chat_scroll;
+        // Only rows that fit fully between the header and footer bars: text is
+        // drawn at a higher z than solid fills on hardware, so a half-clipped
+        // row's text would show through the bars.
+        if (ry < PICK_HEADER_H || ry + PICK_ROW_H > H - PICK_FOOTER_H)
+            continue;
+        draw_chat_row(&s_chats[i], PICK_PADX, ry, W - 2.0f * PICK_PADX, i == s_chat_sel);
+    }
+
+    // Thin scroll indicator when the list overflows the viewport.
+    if (ms > 0.5f && s_chat_n > 0) {
+        float content = (float)s_chat_n * PICK_PITCH;
+        float th = view_h * (view_h / content);
+        if (th < 14.0f)
+            th = 14.0f;
+        float ty = list_y + (view_h - th) * (s_chat_scroll / ms);
+        rrect(W - 4.5f, ty, 2.5f, th, 1.25f, COL_LINE);
+    }
+
+    // Opaque header/footer bars clip any rows scrolling underneath them.
+    rect(0, 0, W, PICK_HEADER_H - 1.0f, COL_BG_BOT);
+    rect(0, PICK_HEADER_H - 1.0f, W, 1.0f, COL_LINE);
+    text_draw(F_HEAD, 14.0f, (PICK_HEADER_H - font_lh(F_HEAD)) / 2.0f - 1.0f, COL_TEXT, 1.0f, "Chats");
+    const char *status = NULL;
+    u32 status_col = COL_DIM2;
+    if (s_chat_list_loading) {
+        status = "Updating\xE2\x80\xA6";
+    } else if (!s_chat_list_ok && s_chat_n > 0) {
+        status = "Couldn't refresh";
+        status_col = COL_ERROR;
+    }
+    if (status) {
+        float lw = text_w(F_SMALL, status);
+        text_draw(F_SMALL, W - lw - 14.0f, (PICK_HEADER_H - font_lh(F_SMALL)) / 2.0f, status_col, 1.0f, status);
+    }
+
+    float fy = H - PICK_FOOTER_H;
+    rect(0, fy, W, PICK_FOOTER_H, COL_BG_BOT);
+    rect(0, fy, W, 1.0f, COL_LINE);
+    const char *hint = "A open  \xE2\x80\xA2  B back  \xE2\x80\xA2  Drag to scroll";
+    if (text_w(F_SMALL, hint) > W - 16.0f)
+        hint = "A open  \xE2\x80\xA2  B back";
+    text_centered(F_SMALL, W / 2, fy + (PICK_FOOTER_H - font_lh(F_SMALL)) / 2.0f + 0.5f,
+                  COL_DIM2, 1.0f, hint);
+
+    if (s_chat_n == 0) {
+        float cy = list_y + view_h / 2.0f;
+        if (s_chat_list_loading) {
+            text_centered(F_BODY, W / 2, cy - font_lh(F_BODY) / 2.0f, COL_DIM, 1.0f,
+                          "Loading chats\xE2\x80\xA6");
+        } else if (!s_chat_list_ok) {
+            text_centered(F_BOLD, W / 2, cy - 16.0f, COL_ERROR, 1.0f, "Couldn't load chats");
+            text_centered(F_SMALL, W / 2, cy + 6.0f, COL_DIM2, 1.0f,
+                          "Check your connection and try again");
+        } else {
+            text_centered(F_BODY, W / 2, cy - font_lh(F_BODY) / 2.0f, COL_DIM, 1.0f, "No chats yet");
+        }
+    }
+}
+
 static void draw_bottom(const ui_state_t *st, unsigned now_ms)
 {
     C2D_TargetClear(s_bottom, COL_BG_BOT);
     C2D_SceneBegin(s_bottom);
     apply_view(BOT_W, BOT_H);
+    if (s_picker_open) {
+        // Full-bottom sheet: draw only the picker so the chat underneath can't
+        // bleed through (its text sits at a higher z than solid fills).
+        draw_chat_picker();
+        return;
+    }
     rect(0, 0, bot_w(), bot_h(), COL_BG_BOT);
 
     ui_layout();
 
     float view_h = chat_view_h();
     float y;
-    if (s_total_h <= view_h - 6)
-        y = 10;
+    // In a side chat the floating title chip occupies the top ~30 px, so
+    // short conversations start below it instead of sliding underneath.
+    float top_inset = s_chat_is_side ? 34.0f : 6.0f;
+    if (s_total_h <= view_h - top_inset)
+        y = s_chat_is_side ? 38.0f : 10.0f;
     else
         y = view_h - s_total_h + s_scroll_up;
 
@@ -1311,11 +1790,20 @@ static void draw_bottom(const ui_state_t *st, unsigned now_ms)
     if (s_hist_n == 0 && !s_stream_on && !s_rec_on)
         draw_empty_state(st, now_ms);
 
-    if (s_scroll_up > 1.0f)
+    // Chips, scrim and toast float above the messages: raise the layer so
+    // their fills also cover bubble text (which otherwise sits above z = 0).
+    s_z = 0.5f;
+    int show_newest = s_scroll_up > 1.0f;
+    if (show_newest || s_chat_is_side)
+        top_scrim(40.0f);
+    if (s_chat_is_side)
+        draw_side_chip();
+    if (show_newest)
         draw_newest_chip(now_ms);
+    draw_toast(now_ms);
+    s_z = 0.0f;
 
     draw_input_bar(st, now_ms);
-    draw_toast(now_ms);
 }
 
 // ---------------------------------------------------------------------------
@@ -1368,6 +1856,8 @@ static void scroll_add(float dy)
 int ui_handle_input(unsigned keys_down, unsigned keys_held, unsigned now_ms)
 {
     int consumed = 0;
+    if (s_picker_open)
+        return 0;
 
     if (keys_down & SCROLL_UP_KEYS) {
         scroll_add(SCROLL_STEP);
@@ -1414,6 +1904,61 @@ static int s_touch_chip;    // touch started on the "Newest" chip (tap)
 static float s_touch_y0;
 static float s_touch_scroll0;
 
+// Touch while the picker sheet is open: drag scrolls the list, a tap on a row
+// selects and chooses it.
+static void picker_touch(int down, int held, int up, float u, float v)
+{
+    float list_y = picker_list_y();
+    float view_h = picker_view_h();
+    if (down) {
+        s_pick_touch_on = 0;
+        s_pick_touch_moved = 0;
+        s_pick_touch_x = u;
+        s_pick_touch_y = v;
+        if (v >= list_y && v < list_y + view_h) {
+            s_pick_touch_on = 1;
+            s_pick_touch_y0 = v;
+            s_pick_touch_scroll0 = s_chat_scroll;
+        }
+        return;
+    }
+    if (!s_pick_touch_on)
+        return;
+    if (held) {
+        s_pick_touch_x = u;
+        s_pick_touch_y = v;
+        float dy = v - s_pick_touch_y0;
+        if (dy > 6.0f || dy < -6.0f)
+            s_pick_touch_moved = 1;
+        if (s_pick_touch_moved) {
+            float ns = s_pick_touch_scroll0 - dy;
+            float ms = picker_max_scroll();
+            if (ns < 0)
+                ns = 0;
+            if (ns > ms)
+                ns = ms;
+            s_chat_scroll = ns;
+        }
+    }
+    if (up) {
+        // Release frames report a zeroed touch position on hardware, so judge
+        // the tap from the last held position instead of u/v.
+        float tu = s_pick_touch_x, tv = s_pick_touch_y;
+        if (!s_pick_touch_moved && tu >= PICK_PADX && tu <= bot_w() - PICK_PADX) {
+            float content_y = (tv - list_y) + s_chat_scroll;
+            if (content_y >= 0) {
+                int idx = (int)(content_y / PICK_PITCH);
+                float in_row = content_y - idx * PICK_PITCH;
+                if (idx >= 0 && idx < s_chat_n && in_row <= PICK_ROW_H) {
+                    s_chat_sel = idx;
+                    picker_choose();
+                }
+            }
+        }
+        s_pick_touch_on = 0;
+    }
+}
+
 void ui_handle_touch(int down, int held, int up, int px, int py)
 {
     // Physical bottom-screen pixel -> UI canvas coordinates (undo apply_view).
@@ -1427,6 +1972,11 @@ void ui_handle_touch(int down, int held, int up, int px, int py)
     } else {
         u = (float)px;
         v = (float)py;
+    }
+
+    if (s_picker_open) {
+        picker_touch(down, held, up, u, v);
+        return;
     }
 
     if (down) {
@@ -1472,4 +2022,60 @@ void ui_handle_touch(int down, int held, int up, int px, int py)
         s_touch_on = 0;
         s_touch_chip = 0;
     }
+}
+
+// --- picker keys ------------------------------------------------------------
+
+int ui_chat_picker_input(unsigned keys_down, unsigned keys_held, unsigned now_ms)
+{
+    if (!s_picker_open)
+        return 0;
+    int consumed = 0;
+    int dir = 0;
+
+    if (keys_down & SCROLL_UP_KEYS) {
+        dir = -1;
+        s_pick_repeat_dir = -1;
+        s_pick_repeat_at = now_ms + SCROLL_REPEAT_DELAY;
+        consumed = 1;
+    } else if (keys_down & SCROLL_DOWN_KEYS) {
+        dir = 1;
+        s_pick_repeat_dir = 1;
+        s_pick_repeat_at = now_ms + SCROLL_REPEAT_DELAY;
+        consumed = 1;
+    } else if (s_pick_repeat_dir < 0 && (keys_held & SCROLL_UP_KEYS)) {
+        consumed = 1;
+        if ((int32_t)(now_ms - s_pick_repeat_at) >= 0) {
+            dir = -1;
+            s_pick_repeat_at = now_ms + SCROLL_REPEAT_RATE;
+        }
+    } else if (s_pick_repeat_dir > 0 && (keys_held & SCROLL_DOWN_KEYS)) {
+        consumed = 1;
+        if ((int32_t)(now_ms - s_pick_repeat_at) >= 0) {
+            dir = 1;
+            s_pick_repeat_at = now_ms + SCROLL_REPEAT_RATE;
+        }
+    } else {
+        s_pick_repeat_dir = 0;
+    }
+
+    if (dir != 0 && s_chat_n > 0) {
+        int ns = s_chat_sel + dir;
+        if (ns < 0)
+            ns = 0;
+        if (ns > s_chat_n - 1)
+            ns = s_chat_n - 1;
+        s_chat_sel = ns;
+        picker_ensure_visible();
+    }
+
+    if (keys_down & KEY_A) {
+        picker_choose();
+        return 1;
+    }
+    if (keys_down & KEY_B) {
+        ui_chat_picker_close();
+        return 1;
+    }
+    return consumed;
 }

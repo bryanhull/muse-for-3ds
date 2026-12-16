@@ -12,6 +12,7 @@
 // All calls are cooperative: muse_connect() blocks through the handshake and
 // muse_poll() drains inbound frames from the UI loop.
 
+#include <algorithm>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -47,13 +48,13 @@ using namespace musegadgets::noise::core;
 #define SCRATCH_CAP (96 * 1024)
 #define MAX_STREAMS 12
 
-enum { SK_NONE = 0, SK_CTRL, SK_SUB, SK_CHAT };
+enum { SK_NONE = 0, SK_CTRL, SK_SUB, SK_CHAT, SK_LIST, SK_HIST };
 
 struct Stream {
     int64_t id = 0;
     int kind = SK_NONE;
     int status = 0;
-    std::vector<uint8_t> buf;   // ctrl: u32-LE framed JSON; others: raw NDJSON bytes
+    std::vector<uint8_t> buf;   // ctrl: u32-LE framed JSON; sub/chat: NDJSON; list/hist: full JSON body
 };
 
 struct Link {
@@ -85,7 +86,16 @@ struct Link {
     int64_t next_stream_id = 1;
     int64_t ctrl_stream = 0;
     int64_t sub_stream = 0;
+    int64_t hist_stream = 0;
+    int64_t list_stream = 0;
     uint32_t last_ping_ms = 0;
+
+    // --- active chat (main chat when chat_id is empty) ---
+    char chat_id[MUSE_CHAT_ID_MAX] = {0};
+    char chat_title[96] = "Main chat";
+    bool chat_is_side = false;
+    bool chat_pending_new = false; // new side chat not created on the server yet
+    int want_history_limit = 0;    // fetch history once the next subscribe is accepted
 
     Stream streams[MAX_STREAMS];
 
@@ -101,7 +111,7 @@ struct Link {
 };
 
 static Link *g_link = nullptr;
-static muse_callbacks_t g_cb = {nullptr, nullptr, nullptr, nullptr};
+static muse_callbacks_t g_cb = {};
 
 // ---------------------------------------------------------------------------
 // small helpers
@@ -467,6 +477,59 @@ static bool send_body_chunk(Link *l, int64_t id, const uint8_t *data, size_t len
     return flush_outbound(l);
 }
 
+// Tell the gateway we are done with a stream (cancels the old chat
+// subscription before opening the next one).
+static bool reset_stream(Link *l, int64_t id, const char *reason)
+{
+    if (!l || !l->session || !id)
+        return false;
+    ResetView rv;
+    rv.code = ResetCode::Cancelled;
+    rv.reason = StringView(reason ? reason : "cancelled");
+    StatusWithSize r = l->session->StartOutboundReset(
+        ServiceType::Daemon, id, rv, ByteSpan(l->svcScratch.data(), l->svcScratch.size()),
+        ByteSpan(l->envScratch.data(), l->envScratch.size()));
+    if (!r.ok()) {
+        cb_log("reset stream %lld failed: %s", (long long)id, r.status().str());
+        return false;
+    }
+    return flush_outbound(l);
+}
+
+static void notify_chat_changed(Link *l)
+{
+    if (g_cb.on_chat_changed)
+        g_cb.on_chat_changed(l->chat_id, l->chat_title, l->chat_is_side ? 1 : 0);
+}
+
+// Open POST /chat/subscribe for the active chat (main chat when chat_id is
+// empty, otherwise that side chat). want_history asks for the history replay
+// once the gateway accepts the subscription.
+static int open_subscribe(Link *l, bool want_history, int hist_limit)
+{
+    char req_id[48];
+    snprintf(req_id, sizeof(req_id), "muse-%08x", (unsigned)net_now_ms());
+    HeaderView hdrs[4];
+    size_t nh = 0;
+    hdrs[nh++] = {StringView("x-request-id"), StringView(req_id)};
+    hdrs[nh++] = {StringView("x-app-id"), StringView(WEB_APP_ID)};
+    hdrs[nh++] = {StringView("Content-Type"), StringView("application/json")};
+    hdrs[nh++] = {StringView("accept"), StringView("application/x-ndjson")};
+    char body[128];
+    if (l->chat_id[0])
+        snprintf(body, sizeof(body), "{\"session_id\":\"%s\"}", l->chat_id);
+    else
+        snprintf(body, sizeof(body), "{}");
+    l->want_history_limit = want_history ? hist_limit : 0;
+    l->sub_stream = open_stream(l, SK_SUB, "POST", "/chat/subscribe", hdrs, nh, body,
+                                strlen(body), true);
+    if (!l->sub_stream) {
+        l->want_history_limit = 0;
+        return -1;
+    }
+    return 0;
+}
+
 static bool ctrl_send_json(Link *l, const char *json)
 {
     if (!l->ctrl_stream)
@@ -724,7 +787,6 @@ static void handle_event_line(Link *l, const char *line, size_t len)
 
 static void handle_chat_ack(Link *l, const char *line, size_t len)
 {
-    (void)l;
     cJSON *root = cJSON_ParseWithLength(line, len);
     if (!root)
         return;
@@ -733,6 +795,19 @@ static void handle_chat_ack(Link *l, const char *line, size_t len)
     const char *mid = jstr(obj, "message_id");
     if (mid)
         cb_log("chat accepted (msg %s)", mid);
+    // A brand-new side chat is created by its first message; follow it now.
+    const char *sid = jstr(obj, "session_id");
+    if (l->chat_pending_new && l->chat_is_side && sid && sid[0]) {
+        l->chat_pending_new = false;
+        if (strcmp(sid, l->chat_id) != 0) {
+            snprintf(l->chat_id, sizeof(l->chat_id), "%s", sid);
+            notify_chat_changed(l);
+        }
+        if (!l->sub_stream) {
+            cb_log("side chat created (%.36s), subscribing", sid);
+            open_subscribe(l, false, 0);
+        }
+    }
     cJSON_Delete(root);
 }
 
@@ -773,8 +848,188 @@ static void stream_feed(Link *l, Stream *s, const uint8_t *data, size_t len)
     s->buf.insert(s->buf.end(), data, data + len);
     if (s->kind == SK_CTRL)
         drain_ctrl(l, s);
-    else
+    else if (s->kind == SK_SUB || s->kind == SK_CHAT)
         drain_lines(l, s);
+}
+
+// ---------------------------------------------------------------------------
+// inbound: chat list + history
+// ---------------------------------------------------------------------------
+
+// Drop "[image:...]" / "[file:...]" attachment placeholders and tidy the
+// whitespace left behind.
+static std::string clean_history_text(const char *in)
+{
+    std::string out;
+    if (!in)
+        return out;
+    for (const char *p = in; *p;) {
+        if (*p == '[' && (strncmp(p, "[image:", 7) == 0 || strncmp(p, "[file:", 6) == 0)) {
+            const char *end = strchr(p, ']');
+            if (!end)
+                break;
+            p = end + 1;
+            continue;
+        }
+        out.push_back(*p++);
+    }
+    size_t b = 0, e = out.size();
+    while (b < e && (out[b] == '\n' || out[b] == '\r' || out[b] == ' ' || out[b] == '\t'))
+        b++;
+    while (e > b && (out[e - 1] == '\n' || out[e - 1] == '\r' || out[e - 1] == ' ' || out[e - 1] == '\t'))
+        e--;
+    std::string res;
+    res.reserve(e - b);
+    int nl = 0;
+    for (size_t i = b; i < e; i++) {
+        char c = out[i];
+        if (c == '\r')
+            continue;
+        if (c == '\n') {
+            if (++nl > 2)
+                continue;
+        } else {
+            nl = 0;
+        }
+        res.push_back(c);
+    }
+    return res;
+}
+
+static void parse_chat_list(Link *l, const std::vector<uint8_t> &buf)
+{
+    (void)l;
+    cJSON *root = cJSON_ParseWithLength((const char *)buf.data(), buf.size());
+    const cJSON *res = root ? cJSON_GetObjectItemCaseSensitive(root, "result") : NULL;
+    const cJSON *arr = res ? cJSON_GetObjectItemCaseSensitive(res, "sessions") : NULL;
+    if (!arr || !cJSON_IsArray(arr)) {
+        cb_log("chat list: unexpected reply (%u bytes)", (unsigned)buf.size());
+        cJSON_Delete(root);
+        if (g_cb.on_chats)
+            g_cb.on_chats(NULL, 0, 0);
+        return;
+    }
+    std::vector<muse_chat_info_t> chats;
+    const cJSON *it = NULL;
+    cJSON_ArrayForEach(it, arr) {
+        if ((int)chats.size() >= MUSE_MAX_CHATS)
+            break;
+        const cJSON *arch = cJSON_GetObjectItemCaseSensitive(it, "archived");
+        if (arch && cJSON_IsTrue(arch))
+            continue;
+        const cJSON *peer = cJSON_GetObjectItemCaseSensitive(it, "peer_sidechat");
+        if (peer && cJSON_IsTrue(peer))
+            continue;
+        const char *id = jstr(it, "session_id");
+        if (!id || !id[0])
+            continue;
+        muse_chat_info_t c;
+        memset(&c, 0, sizeof(c));
+        snprintf(c.id, sizeof(c.id), "%s", id);
+        const char *title = jstr(it, "title");
+        snprintf(c.title, sizeof(c.title), "%s", (title && title[0]) ? title : "Side chat");
+        const cJSON *prim = cJSON_GetObjectItemCaseSensitive(it, "is_primary");
+        c.is_main = (prim && cJSON_IsTrue(prim)) ? 1 : 0;
+        const cJSON *unread = cJSON_GetObjectItemCaseSensitive(it, "unread_count");
+        c.unread = (unread && cJSON_IsNumber(unread)) ? unread->valueint : 0;
+        const cJSON *pin = cJSON_GetObjectItemCaseSensitive(it, "pinned");
+        c.pinned = (pin && cJSON_IsTrue(pin)) ? 1 : 0;
+        const cJSON *upd = cJSON_GetObjectItemCaseSensitive(it, "updated_at_ms");
+        c.updated_at_ms = (upd && cJSON_IsNumber(upd)) ? (int64_t)upd->valuedouble : 0;
+        chats.push_back(c);
+    }
+    cJSON_Delete(root);
+    // Main chat first, then pinned side chats, then most recently updated.
+    std::sort(chats.begin(), chats.end(), [](const muse_chat_info_t &a, const muse_chat_info_t &b) {
+        if (a.is_main != b.is_main)
+            return a.is_main > b.is_main;
+        if (a.pinned != b.pinned)
+            return a.pinned > b.pinned;
+        return a.updated_at_ms > b.updated_at_ms;
+    });
+    cb_log("chat list: %d chats", (int)chats.size());
+    if (g_cb.on_chats)
+        g_cb.on_chats(chats.empty() ? NULL : chats.data(), (int)chats.size(), 1);
+}
+
+static void parse_history(Link *l, const std::vector<uint8_t> &buf)
+{
+    (void)l;
+    std::vector<std::pair<int, std::string>> msgs;
+    cJSON *root = cJSON_ParseWithLength((const char *)buf.data(), buf.size());
+    const cJSON *res = root ? cJSON_GetObjectItemCaseSensitive(root, "result") : NULL;
+    const cJSON *arr = res ? cJSON_GetObjectItemCaseSensitive(res, "chat_events") : NULL;
+    if (arr && cJSON_IsArray(arr)) {
+        const cJSON *it = NULL;
+        cJSON_ArrayForEach(it, arr) {
+            const char *ev = jstr(it, "event_name");
+            if (!ev)
+                continue;
+            int who;
+            if (strcmp(ev, "message.user") == 0)
+                who = 0;
+            else if (strcmp(ev, "message.assistant") == 0 || strcmp(ev, "delta.message_done") == 0)
+                who = 1;
+            else
+                continue; // widgets, status rows, deltas
+            const char *text = jstr(it, "display_text");
+            if (!text || !text[0])
+                text = jstr(it, "content");
+            if (!text || !text[0])
+                text = jstr(it, "text");
+            std::string clean = clean_history_text(text);
+            if (clean.empty())
+                continue;
+            msgs.emplace_back(who, clean);
+        }
+    } else {
+        cb_log("history: unexpected reply (%u bytes)", (unsigned)buf.size());
+    }
+    cJSON_Delete(root);
+    cb_log("history: %d messages", (int)msgs.size());
+    if (g_cb.on_history_begin)
+        g_cb.on_history_begin();
+    for (size_t i = 0; i < msgs.size(); i++) {
+        if (g_cb.on_history_msg)
+            g_cb.on_history_msg(msgs[i].first, msgs[i].second.c_str());
+    }
+    if (g_cb.on_history_end)
+        g_cb.on_history_end((int)msgs.size());
+}
+
+// Called once a stream's body has ended (or was reset), before its slot is
+// freed: list/history bodies are parsed here, chat acks are flushed.
+static void finish_stream(Link *l, Stream *s)
+{
+    if (!s)
+        return;
+    if (s->kind == SK_LIST) {
+        if (l->list_stream == s->id)
+            l->list_stream = 0;
+        if (s->status >= 200 && s->status < 300) {
+            parse_chat_list(l, s->buf);
+        } else if (g_cb.on_chats) {
+            g_cb.on_chats(NULL, 0, 0);
+        }
+    } else if (s->kind == SK_HIST) {
+        if (l->hist_stream == s->id)
+            l->hist_stream = 0;
+        if (s->status >= 200 && s->status < 300) {
+            parse_history(l, s->buf);
+        } else {
+            if (s->status)
+                cb_log("chat/history -> HTTP %d", s->status);
+            if (g_cb.on_history_begin)
+                g_cb.on_history_begin();
+            if (g_cb.on_history_end)
+                g_cb.on_history_end(0);
+        }
+    } else if (s->kind == SK_CHAT) {
+        // The ack may arrive without a trailing newline; hand over what's left.
+        if (!s->buf.empty())
+            handle_chat_ack(l, (const char *)s->buf.data(), s->buf.size());
+        s->buf.clear();
+    }
 }
 
 static void handle_frame(Link *l, const DecodedServiceFrame &frame)
@@ -802,20 +1057,46 @@ static void handle_frame(Link *l, const DecodedServiceFrame &frame)
                 }
             } else if (s->kind == SK_SUB) {
                 cb_log("chat/subscribe -> HTTP %d", status);
+                if (status >= 200 && status < 300) {
+                    if (l->want_history_limit > 0) {
+                        int lim = l->want_history_limit;
+                        l->want_history_limit = 0;
+                        muse_fetch_history(lim);
+                    }
+                } else if (status == 404 && l->chat_is_side && !l->chat_pending_new) {
+                    // The side chat is gone: fall back to the main chat.
+                    cb_log("side chat not found - back to the main chat");
+                    l->chat_id[0] = '\0';
+                    snprintf(l->chat_title, sizeof(l->chat_title), "Main chat");
+                    l->chat_is_side = false;
+                    l->want_history_limit = 0;
+                    notify_chat_changed(l);
+                    open_subscribe(l, true, MUSE_HISTORY_LIMIT);
+                } else {
+                    l->want_history_limit = 0;
+                }
             } else if (s->kind == SK_CTRL) {
                 cb_log("link-control -> HTTP %d", status);
+            } else if (s->kind == SK_LIST) {
+                cb_log("session/list -> HTTP %d", status);
+            } else if (s->kind == SK_HIST) {
+                cb_log("chat/history -> HTTP %d", status);
             }
         }
         if (!frame.response.body.empty())
             stream_feed(l, s, frame.response.body.data(), frame.response.body.size());
-        if (frame.response.end_body && s)
+        if (frame.response.end_body && s) {
+            finish_stream(l, s);
             free_stream(l, frame.stream_id);
+        }
         break;
     }
     case ServiceFrameKind::BodyChunk:
         stream_feed(l, s, frame.body_chunk.data.data(), frame.body_chunk.data.size());
-        if (frame.body_chunk.end_body && s)
+        if (frame.body_chunk.end_body && s) {
+            finish_stream(l, s);
             free_stream(l, frame.stream_id);
+        }
         break;
     case ServiceFrameKind::Reset: {
         cb_log("stream %lld reset (code %d) %.*s", (long long)frame.stream_id,
@@ -831,6 +1112,8 @@ static void handle_frame(Link *l, const DecodedServiceFrame &frame)
                                               : l->turn_text.c_str());
             l->turn_text.clear();
         }
+        if (s)
+            finish_stream(l, s);
         free_stream(l, frame.stream_id);
         break;
     }
@@ -891,6 +1174,10 @@ extern "C" void muse_disconnect(void)
     l->turn_text.clear();
     l->ctrl_stream = 0;
     l->sub_stream = 0;
+    l->hist_stream = 0;
+    l->list_stream = 0;
+    l->want_history_limit = 0;
+    l->chat_pending_new = false;
 }
 
 static char *build_register_json(Link *l, const char *req_id)
@@ -1088,22 +1375,17 @@ extern "C" int muse_connect(char *err, size_t err_cap)
         return -1;
     }
 
-    // Open the chat event subscription.
-    {
-        char req_id[48];
-        snprintf(req_id, sizeof(req_id), "muse-%08x", (unsigned)net_now_ms());
-        HeaderView hdrs[4];
-        size_t nh = 0;
-        hdrs[nh++] = {StringView("x-request-id"), StringView(req_id)};
-        hdrs[nh++] = {StringView("x-app-id"), StringView(WEB_APP_ID)};
-        hdrs[nh++] = {StringView("Content-Type"), StringView("application/json")};
-        hdrs[nh++] = {StringView("accept"), StringView("application/x-ndjson")};
-        l->sub_stream = open_stream(l, SK_SUB, "POST", "/chat/subscribe", hdrs, nh, "{}", 2, true);
-        if (!l->sub_stream) {
-            snprintf(err, err_cap, "cannot open /chat/subscribe");
-            muse_disconnect();
-            return -1;
-        }
+    // A fresh connection starts on the main chat and follows it; the history
+    // replay is fetched once the subscription is accepted.
+    l->chat_id[0] = '\0';
+    snprintf(l->chat_title, sizeof(l->chat_title), "Main chat");
+    l->chat_is_side = false;
+    l->chat_pending_new = false;
+    notify_chat_changed(l);
+    if (open_subscribe(l, true, MUSE_HISTORY_LIMIT) != 0) {
+        snprintf(err, err_cap, "cannot open /chat/subscribe");
+        muse_disconnect();
+        return -1;
     }
 
     set_status(l, MUSE_STATUS_READY, "online");
@@ -1226,6 +1508,8 @@ extern "C" int muse_send_chat(const char *text)
     cJSON *body = cJSON_CreateObject();
     cJSON_AddStringToObject(body, "message", text);
     cJSON_AddStringToObject(body, "output_modality", "text");
+    if (l->chat_id[0])
+        cJSON_AddStringToObject(body, "session_id", l->chat_id);
     char *json = cJSON_PrintUnformatted(body);
     cJSON_Delete(body);
     if (!json)
@@ -1249,8 +1533,10 @@ extern "C" int muse_send_chat(const char *text)
     "emojis; use plain text, because emojis and markdown cause problems for audio playback."
 
 static const char VOICE_NOTE_HEAD[] =
-    "{\"message\":\"" MUSE_VOICE_NOTE_INSTRUCTION "\",\"output_modality\":\"text\","
-    "\"items\":[{\"type\":\"file\","
+    "{\"message\":\"" MUSE_VOICE_NOTE_INSTRUCTION "\",\"output_modality\":\"text\"";
+
+static const char VOICE_NOTE_ITEMS[] =
+    ",\"items\":[{\"type\":\"file\","
     "\"mime_type\":\"audio/wav\",\"filename\":\"voice_note.wav\",\"data_base64\":\"";
 
 static const char VOICE_NOTE_TAIL[] = "\"}]}";
@@ -1340,7 +1626,13 @@ extern "C" int muse_send_voice(const int16_t *pcm, size_t samples)
     memcpy(wav + 44, pcm, data_bytes);
 
     size_t b64_len = 4 * ((wav_bytes + 2) / 3);
-    size_t head_len = sizeof(VOICE_NOTE_HEAD) - 1;
+    char sid[96];
+    if (l->chat_id[0])
+        snprintf(sid, sizeof(sid), ",\"session_id\":\"%s\"", l->chat_id);
+    else
+        sid[0] = '\0';
+    size_t sid_len = strlen(sid);
+    size_t head_len = (sizeof(VOICE_NOTE_HEAD) - 1) + sid_len + (sizeof(VOICE_NOTE_ITEMS) - 1);
     size_t tail_len = sizeof(VOICE_NOTE_TAIL) - 1;
     size_t body_len = head_len + b64_len + tail_len;
     char *body = (char *)malloc(body_len + 1);
@@ -1349,9 +1641,16 @@ extern "C" int muse_send_voice(const int16_t *pcm, size_t samples)
         cb_log("out of memory for voice note");
         return -1;
     }
-    memcpy(body, VOICE_NOTE_HEAD, head_len);
-    b64_encode(wav, wav_bytes, body + head_len);
-    memcpy(body + head_len + b64_len, VOICE_NOTE_TAIL, tail_len);
+    char *p = body;
+    memcpy(p, VOICE_NOTE_HEAD, sizeof(VOICE_NOTE_HEAD) - 1);
+    p += sizeof(VOICE_NOTE_HEAD) - 1;
+    memcpy(p, sid, sid_len);
+    p += sid_len;
+    memcpy(p, VOICE_NOTE_ITEMS, sizeof(VOICE_NOTE_ITEMS) - 1);
+    p += sizeof(VOICE_NOTE_ITEMS) - 1;
+    b64_encode(wav, wav_bytes, p);
+    p += b64_len;
+    memcpy(p, VOICE_NOTE_TAIL, tail_len);
     body[body_len] = '\0';
     free(wav);
 
@@ -1376,4 +1675,152 @@ extern "C" void muse_cancel_turn(void)
     l->turn_msg_id[0] = 0;
     l->turn_text.clear();
     set_status(l, MUSE_STATUS_READY, "online");
+}
+
+// ---------------------------------------------------------------------------
+// side chats: list, switch, history
+// ---------------------------------------------------------------------------
+
+static void cancel_turn_state(Link *l)
+{
+    l->turn_active = false;
+    l->turn_have_msg = false;
+    l->turn_voice = false;
+    l->turn_heard = false;
+    l->turn_msg_id[0] = 0;
+    l->turn_text.clear();
+}
+
+static void close_chat_streams(Link *l)
+{
+    if (l->sub_stream) {
+        reset_stream(l, l->sub_stream, "chat switch");
+        free_stream(l, l->sub_stream);
+        l->sub_stream = 0;
+    }
+    if (l->hist_stream) {
+        reset_stream(l, l->hist_stream, "chat switch");
+        free_stream(l, l->hist_stream);
+        l->hist_stream = 0;
+    }
+    l->want_history_limit = 0;
+}
+
+extern "C" int muse_list_chats(void)
+{
+    Link *l = g_link;
+    if (!l || !l->connected || !l->session)
+        return -1;
+    if (l->list_stream) {
+        reset_stream(l, l->list_stream, "new list request");
+        free_stream(l, l->list_stream);
+        l->list_stream = 0;
+    }
+    char req_id[48];
+    make_uuid(req_id, sizeof(req_id));
+    HeaderView hdrs[3];
+    size_t nh = 0;
+    hdrs[nh++] = {StringView("x-request-id"), StringView(req_id)};
+    hdrs[nh++] = {StringView("x-app-id"), StringView(WEB_APP_ID)};
+    hdrs[nh++] = {StringView("accept"), StringView("application/json")};
+    int64_t id = open_stream(l, SK_LIST, "GET", "/api/session/list?include_peer_sidechats=true",
+                             hdrs, nh, "", 0, true);
+    if (!id)
+        return -1;
+    l->list_stream = id;
+    return 0;
+}
+
+extern "C" int muse_fetch_history(int limit)
+{
+    Link *l = g_link;
+    if (!l || !l->connected || !l->session)
+        return -1;
+    if (limit < 1)
+        limit = 1;
+    if (limit > 50)
+        limit = 50;
+    if (l->hist_stream) {
+        reset_stream(l, l->hist_stream, "new history request");
+        free_stream(l, l->hist_stream);
+        l->hist_stream = 0;
+    }
+    char req_id[48];
+    make_uuid(req_id, sizeof(req_id));
+    HeaderView hdrs[3];
+    size_t nh = 0;
+    hdrs[nh++] = {StringView("x-request-id"), StringView(req_id)};
+    hdrs[nh++] = {StringView("x-app-id"), StringView(WEB_APP_ID)};
+    hdrs[nh++] = {StringView("accept"), StringView("application/json")};
+    char path[192];
+    if (l->chat_id[0])
+        snprintf(path, sizeof(path), "/chat/history?limit=%d&session_id=%s", limit, l->chat_id);
+    else
+        snprintf(path, sizeof(path), "/chat/history?limit=%d", limit);
+    int64_t id = open_stream(l, SK_HIST, "GET", path, hdrs, nh, "", 0, true);
+    if (!id)
+        return -1;
+    l->hist_stream = id;
+    return 0;
+}
+
+extern "C" int muse_switch_chat(const char *session_id, const char *title)
+{
+    Link *l = g_link;
+    if (!l || !l->connected || !l->session)
+        return -1;
+    cancel_turn_state(l);
+    close_chat_streams(l);
+    l->chat_pending_new = false;
+    if (session_id && session_id[0]) {
+        snprintf(l->chat_id, sizeof(l->chat_id), "%s", session_id);
+        snprintf(l->chat_title, sizeof(l->chat_title), "%s", (title && title[0]) ? title : "Side chat");
+        l->chat_is_side = true;
+    } else {
+        l->chat_id[0] = '\0';
+        snprintf(l->chat_title, sizeof(l->chat_title), "Main chat");
+        l->chat_is_side = false;
+    }
+    cb_log("switching to %s chat (%.36s)", l->chat_is_side ? "side" : "main", l->chat_title);
+    notify_chat_changed(l);
+    if (open_subscribe(l, true, MUSE_HISTORY_LIMIT) != 0) {
+        cb_log("cannot open /chat/subscribe");
+        return -1;
+    }
+    set_status(l, MUSE_STATUS_READY, "online");
+    return 0;
+}
+
+extern "C" int muse_new_side_chat(void)
+{
+    Link *l = g_link;
+    if (!l || !l->connected || !l->session)
+        return -1;
+    cancel_turn_state(l);
+    close_chat_streams(l);
+    char id[MUSE_CHAT_ID_MAX];
+    make_uuid(id, sizeof(id));
+    snprintf(l->chat_id, sizeof(l->chat_id), "%s", id);
+    snprintf(l->chat_title, sizeof(l->chat_title), "New side chat");
+    l->chat_is_side = true;
+    l->chat_pending_new = true;
+    cb_log("new side chat %.36s", l->chat_id);
+    notify_chat_changed(l);
+    set_status(l, MUSE_STATUS_READY, "online");
+    return 0;
+}
+
+extern "C" const char *muse_active_chat_id(void)
+{
+    return g_link ? g_link->chat_id : "";
+}
+
+extern "C" const char *muse_active_chat_title(void)
+{
+    return g_link ? g_link->chat_title : "Main chat";
+}
+
+extern "C" int muse_active_is_side(void)
+{
+    return (g_link && g_link->chat_is_side) ? 1 : 0;
 }

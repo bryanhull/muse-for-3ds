@@ -17,12 +17,35 @@ typedef enum {
     MUSE_STATUS_ERROR,
 } muse_status_t;
 
+// One entry of the chat list (GET /api/session/list). id is the session_id;
+// the main chat has is_main = 1. Side chats are threads (is_thread on the wire).
+#define MUSE_CHAT_ID_MAX 64
+#define MUSE_MAX_CHATS 40
+typedef struct {
+    char id[MUSE_CHAT_ID_MAX];
+    char title[96];
+    int is_main;
+    int unread;
+    int pinned;
+    int64_t updated_at_ms;
+} muse_chat_info_t;
+
 typedef struct {
     void (*on_status)(int status, const char *detail);
     void (*on_reply_delta)(const char *text);       // assistant text chunk
     void (*on_reply_done)(const char *full_text);   // one assistant message finished
     void (*on_log)(const char *line);               // diagnostic line
     void (*on_heard)(const char *text);             // voice-note transcript
+    // Chat list answered: chats[0] is the main chat, then side chats.
+    // ok == 0 when the request or its JSON failed.
+    void (*on_chats)(const muse_chat_info_t *chats, int count, int ok);
+    // History replay after switching chats (or right after connecting):
+    // begin, one call per message, then end with the number of messages.
+    void (*on_history_begin)(void);
+    void (*on_history_msg)(int role, const char *text); // 0 user, 1 Muse
+    void (*on_history_end)(int count);
+    // The active chat changed (switch, new side chat, or fallback to main).
+    void (*on_chat_changed)(const char *session_id, const char *title, int is_side);
 } muse_callbacks_t;
 
 void muse_link_set_callbacks(const muse_callbacks_t *cbs);
@@ -61,6 +84,36 @@ int muse_send_voice(const int16_t *pcm, size_t samples);
 
 // Locally abandon the active turn (e.g. after a reply timeout).
 void muse_cancel_turn(void);
+
+// --- side chats -------------------------------------------------------------
+// The Muse backend keeps "side chats" (threads) next to the main chat. Each
+// has its own session_id: /chat/subscribe {"session_id"} follows it,
+// /chat/history?session_id=... replays it, and /chat/stream {"session_id"}
+// posts into it (a brand-new id creates a new side chat).
+
+// Number of messages requested when a chat is opened.
+#define MUSE_HISTORY_LIMIT 20
+
+// Ask for the chat list (async: answered by on_chats).
+int muse_list_chats(void);
+
+// Switch the active chat and follow it. session_id NULL/"" selects the main
+// chat. History is fetched once the subscription is accepted (on_history_*).
+// Returns 0 if the subscribe request was sent, -1 otherwise.
+int muse_switch_chat(const char *session_id, const char *title);
+
+// Start a brand-new side chat: generates a session_id locally and clears the
+// subscription; the first message sent creates it on the server and then
+// subscribes to it. Returns 0 ok, -1 if not connected.
+int muse_new_side_chat(void);
+
+// Fetch recent history for the active chat (async: on_history_*).
+int muse_fetch_history(int limit);
+
+// Active chat info ("" / "Main chat" / is_side 0 for the main chat).
+const char *muse_active_chat_id(void);
+const char *muse_active_chat_title(void);
+int muse_active_is_side(void);
 
 int muse_is_connected(void);
 

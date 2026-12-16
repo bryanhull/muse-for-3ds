@@ -43,6 +43,12 @@ static int g_ptt_latched = 0;   // auto-finished at max length; wait for release
 static int g_voice_turn = 0;    // a voice note is awaiting transcript/reply
 static unsigned g_voice_sent_ms = 0;
 
+// Side chats: cached picker rows and the "brand-new side chat" flag (its first
+// message creates it on the server, until then it has no history).
+static ui_chat_item_t g_chat_items[UI_MAX_CHATS];
+static int g_chat_n = 0;
+static int g_side_new = 0;
+
 static void filelog(const char *fmt, ...)
 {
     if (!g_logfile)
@@ -98,6 +104,121 @@ static void on_heard(const char *text)
 {
     filelog("heard: %s", text);
     ui_history_update_last(0, text);
+    if (g_side_new && text && text[0]) {
+        // First turn of a new side chat: title it from the transcript.
+        g_side_new = 0;
+        char t[96];
+        snprintf(t, sizeof(t), "%s", text);
+        for (char *p = t; *p; p++)
+            if (*p == '\n' || *p == '\r')
+                *p = ' ';
+        ui_chat_set_active(muse_active_chat_id(), t, 1, 0);
+    }
+}
+
+static void on_chat_changed(const char *session_id, const char *title, int is_side)
+{
+    if (!is_side)
+        g_side_new = 0;
+    ui_chat_set_active(session_id, title, is_side, is_side && g_side_new);
+    filelog("active chat: %s (%.40s)%s", is_side ? "side" : "main",
+            title ? title : "", g_side_new ? " [new]" : "");
+}
+
+static void on_history_begin(void)
+{
+    ui_history_clear();
+    ui_stream_reset();
+    ui_chat_set_loading(1);
+}
+
+static void on_history_msg(int role, const char *text)
+{
+    ui_history_push(role ? 1 : 0, text ? text : "");
+}
+
+static void on_history_end(int count)
+{
+    ui_chat_set_loading(0);
+    filelog("history: %d messages", count);
+}
+
+static void on_chats(const muse_chat_info_t *chats, int count, int ok)
+{
+    memset(g_chat_items, 0, sizeof(g_chat_items));
+    g_chat_n = 0;
+    if (!ok) {
+        ui_chats_set(NULL, 0, 0, 0);
+        filelog("chat list failed");
+        return;
+    }
+
+    // Row 0: "New side chat" action.
+    ui_chat_item_t *it = &g_chat_items[g_chat_n++];
+    it->is_new = 1;
+    snprintf(it->title, sizeof(it->title), "New side chat");
+
+    const char *active_id = muse_active_chat_id();
+    int active_side = muse_active_is_side();
+    int have_main = 0;
+
+    // Main chat first (the link puts it first, but don't rely on it).
+    for (int i = 0; i < count && g_chat_n < UI_MAX_CHATS; i++) {
+        const muse_chat_info_t *c = &chats[i];
+        if (!c->is_main)
+            continue;
+        have_main = 1;
+        it = &g_chat_items[g_chat_n++];
+        snprintf(it->id, sizeof(it->id), "%s", c->id);
+        snprintf(it->title, sizeof(it->title), "%s", c->title[0] ? c->title : "Main chat");
+        it->is_main = 1;
+        it->unread = c->unread;
+        it->pinned = c->pinned;
+        it->is_current = !active_side;
+    }
+    if (!have_main && g_chat_n < UI_MAX_CHATS) {
+        // No main entry in the list: still offer a way back to it.
+        it = &g_chat_items[g_chat_n++];
+        it->is_main = 1;
+        snprintf(it->title, sizeof(it->title), "Main chat");
+        it->is_current = !active_side;
+    }
+
+    // Side chats in the order the link sorted them.
+    for (int i = 0; i < count && g_chat_n < UI_MAX_CHATS; i++) {
+        const muse_chat_info_t *c = &chats[i];
+        if (c->is_main)
+            continue;
+        it = &g_chat_items[g_chat_n++];
+        snprintf(it->id, sizeof(it->id), "%s", c->id);
+        snprintf(it->title, sizeof(it->title), "%s", c->title[0] ? c->title : "Side chat");
+        it->unread = c->unread;
+        it->pinned = c->pinned;
+        int is_active = active_side && strcmp(c->id, active_id) == 0;
+        it->is_current = is_active;
+        if (is_active) {
+            // Adopt the server's title for the active side chat (also turns a
+            // just-created "New side chat" into its real title).
+            if (g_side_new) {
+                g_side_new = 0;
+                ui_chat_set_loading(0);
+            }
+            if (c->title[0])
+                ui_chat_set_active(c->id, c->title, 1, 0);
+        }
+    }
+
+    ui_chats_set(g_chat_items, g_chat_n, 0, 1);
+    filelog("chat list: %d rows", g_chat_n);
+}
+
+// Open the picker and ask the gateway for a fresh list.
+static void refresh_chat_list(void)
+{
+    if (muse_list_chats() == 0)
+        ui_chats_set(g_chat_items, g_chat_n, 1, 1);
+    else
+        ui_chats_set(g_chat_items, g_chat_n, 0, 0);
 }
 
 static void ptt_abort(void)
@@ -256,7 +377,9 @@ int main(int argc, char **argv)
     if (g_autorotate && motion_init() != 0)
         filelog("motion: accelerometer unavailable");
 
-    muse_callbacks_t cbs = {on_status, on_delta, on_done, on_log, on_heard};
+    muse_callbacks_t cbs = {on_status, on_delta, on_done, on_log, on_heard,
+                            on_chats, on_history_begin, on_history_msg, on_history_end,
+                            on_chat_changed};
     muse_link_set_callbacks(&cbs);
 
     if (net_init() != 0) {
@@ -307,10 +430,18 @@ int main(int argc, char **argv)
         rotation_step(down);
 
         // Chat scrolling: D-pad / Circle Pad / C-Stick (holding repeats) and
-        // drag or tap the "Newest" chip on the touch screen.
-        if (ui_handle_input(down, held, net_now_ms()))
+        // drag or tap the "Newest" chip on the touch screen. While the chat
+        // picker sheet is open its keys take over instead.
+        unsigned now = net_now_ms();
+        int picker_open = ui_chat_picker_is_open();
+        if (picker_open) {
+            ui_chat_picker_input(down, held, now);
+            down &= ~(KEY_UP | KEY_DOWN | KEY_RIGHT | KEY_CSTICK_UP | KEY_CSTICK_DOWN |
+                      KEY_CSTICK_RIGHT | KEY_A | KEY_B);
+        } else if (ui_handle_input(down, held, now)) {
             down &= ~(KEY_UP | KEY_DOWN | KEY_RIGHT | KEY_CSTICK_UP | KEY_CSTICK_DOWN |
                       KEY_CSTICK_RIGHT);
+        }
         {
             touchPosition tp;
             hidTouchRead(&tp);
@@ -319,6 +450,38 @@ int main(int argc, char **argv)
             int t_up = (released & KEY_TOUCH) != 0;
             if (t_down || t_held || t_up)
                 ui_handle_touch(t_down, t_held, t_up, (int)tp.px, (int)tp.py);
+        }
+
+        // A chat picked in the sheet: switch to it, or start a new side chat.
+        {
+            ui_chat_item_t chosen;
+            if (ui_chat_picker_take(&chosen)) {
+                ptt_abort();
+                if (chosen.is_new) {
+                    g_side_new = 1;
+                    ui_history_clear();
+                    ui_stream_reset();
+                    ui_chat_set_loading(0);
+                    if (muse_new_side_chat() != 0) {
+                        g_side_new = 0;
+                        ui_history_push(1, "Couldn't start a side chat - try reconnecting with X.");
+                    } else {
+                        filelog("ui: new side chat");
+                    }
+                } else {
+                    g_side_new = 0;
+                    ui_history_clear();
+                    ui_stream_reset();
+                    if (muse_switch_chat(chosen.is_main ? NULL : chosen.id,
+                                         chosen.is_main ? NULL : chosen.title) == 0) {
+                        ui_chat_set_loading(1);
+                        filelog("ui: switch to %s", chosen.is_main ? "main" : chosen.id);
+                    } else {
+                        ui_chat_set_loading(0);
+                        ui_history_push(1, "Couldn't switch chats - try reconnecting with X.");
+                    }
+                }
+            }
         }
 
         if (g_ui.signin_active) {
@@ -342,10 +505,13 @@ int main(int argc, char **argv)
                 g_ui.signin_active = 0;
             }
         } else if (g_ui.connected) {
+            // While the chat picker sheet is open the link still pumps, but
+            // chat actions (PTT, type, reconnect, sign out) wait for it to close.
+            int sheet = ui_chat_picker_is_open();
             // Push-to-talk: hold L or R to record the microphone, release to
             // send the take as a Muse voice note.
-            int ptt_held = (hidKeysHeld() & (KEY_L | KEY_R)) != 0;
-            if (!g_ptt_recording && !g_ptt_latched && (down & (KEY_L | KEY_R)) &&
+            int ptt_held = !sheet && (hidKeysHeld() & (KEY_L | KEY_R)) != 0;
+            if (!sheet && !g_ptt_recording && !g_ptt_latched && (down & (KEY_L | KEY_R)) &&
                 g_ui.status != MUSE_STATUS_THINKING) {
                 if (voice_record_start() == 0) {
                     g_ptt_recording = 1;
@@ -381,6 +547,11 @@ int main(int argc, char **argv)
                                 (double)samples / (double)VOICE_RATE, (unsigned)samples);
                         ui_history_push(0, "Voice note");
                         ui_stream_begin();
+                        if (g_side_new) {
+                            // First turn of a new side chat: it now exists.
+                            g_side_new = 0;
+                            ui_chat_set_active(muse_active_chat_id(), "Voice note", 1, 0);
+                        }
                         g_voice_turn = 1;
                         g_voice_sent_ms = net_now_ms();
                         g_ui.status = MUSE_STATUS_THINKING;
@@ -400,6 +571,7 @@ int main(int argc, char **argv)
             if (muse_poll(16) < 0) {
                 g_ui.connected = 0;
                 ptt_abort();
+                ui_chat_picker_close();
                 if (g_ui.error[0] == '\0')
                     snprintf(g_ui.error, sizeof(g_ui.error), "connection lost - press X to retry");
             }
@@ -411,6 +583,11 @@ int main(int argc, char **argv)
                 ui_stream_reset();
                 ui_history_push(1, "No reply from Muse - try again.");
             }
+            if (down & KEY_B) {
+                ui_chat_picker_open();
+                refresh_chat_list();
+                filelog("ui: chat picker open");
+            }
             if ((down & KEY_A) && !g_ptt_recording) {
                 char text[1024];
                 if (ask_input(text, sizeof(text))) {
@@ -419,6 +596,15 @@ int main(int argc, char **argv)
                     if (muse_send_chat(text) != 0) {
                         ui_stream_reset();
                         ui_history_push(1, "Couldn't send that - try reconnecting with X.");
+                    } else if (g_side_new) {
+                        // First message creates the side chat; title it locally.
+                        g_side_new = 0;
+                        char t[96];
+                        snprintf(t, sizeof(t), "%s", text);
+                        for (char *p = t; *p; p++)
+                            if (*p == '\n' || *p == '\r')
+                                *p = ' ';
+                        ui_chat_set_active(muse_active_chat_id(), t, 1, 0);
                     }
                 }
             }
@@ -426,12 +612,14 @@ int main(int argc, char **argv)
                 ptt_abort();
                 muse_disconnect();
                 g_ui.connected = 0;
+                ui_chat_picker_close();
                 try_connect();
             }
             if (down & KEY_Y) {
                 ptt_abort();
                 muse_disconnect();
                 g_ui.connected = 0;
+                ui_chat_picker_close();
                 remove("sdmc:/muse/cookie.txt");
                 g_ui.have_cookie = 0;
                 start_signin();

@@ -57,4 +57,37 @@ void ui_cycle_rotation(void);
 // Visible for a couple of seconds from now_ms, then fades out.
 void ui_toast(const char *text, unsigned now_ms);
 
+// --- side chats / chat picker ------------------------------------------------
+#define UI_MAX_CHATS 48
+typedef struct {
+    char id[64];
+    char title[96];
+    int is_main;
+    int is_new;      // "New side chat" action row (id empty)
+    int unread;
+    int pinned;
+    int is_current;
+} ui_chat_item_t;
+
+// Active chat: shown on the top screen (SIDE CHAT + title) and as a floating
+// chip on the chat. is_new = 1 for a fresh side chat with no messages yet.
+void ui_chat_set_active(const char *id, const char *title, int is_side, int is_new);
+// History replay in progress for the active chat.
+void ui_chat_set_loading(int loading);
+
+// Replace the chat list shown by the picker (main.c supplies the "New side
+// chat" and "Main chat" rows, then the side chats). loading = request in
+// flight, ok = last request succeeded.
+void ui_chats_set(const ui_chat_item_t *items, int count, int loading, int ok);
+
+// Bottom-screen chat picker sheet.
+void ui_chat_picker_open(void);
+void ui_chat_picker_close(void);
+int ui_chat_picker_is_open(void);
+// Keys while the picker is open: up/down navigate (hold repeats), A chooses,
+// B closes. Returns 1 if the key was consumed.
+int ui_chat_picker_input(unsigned keys_down, unsigned keys_held, unsigned now_ms);
+// 1 when a chat was chosen (A or tapping a row); fills *out and clears it.
+int ui_chat_picker_take(ui_chat_item_t *out);
+
 #endif

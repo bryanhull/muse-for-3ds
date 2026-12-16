@@ -104,6 +104,8 @@ section. On real hardware `sdmc:/` is the SD card root:
 - [ ] Hold `L`/`R` -> recording UI -> release -> voice note sent, transcript + reply
 - [ ] `SELECT` cycles upright / clockwise / counter-clockwise; `rotation.txt` updates
 - [ ] `ZL` toggles auto-rotate; tilting the console turns the screens; `autorotate.txt` updates
+- [ ] `B` opens the chat picker; picking a side chat replays its history and sends replies into it
+- [ ] "New side chat" -> first message creates the thread and shows up in the picker
 - [ ] `X` reconnects, `Y` forgets the cookie, `START` exits
 
 ## Sign in (no BLE, no Muse app needed)
@@ -142,6 +144,15 @@ Bottom screen (canvas `#FAFAFA`)
   (or the contextual hint), plus `Hold L/R to talk` when online. While recording
   it becomes a live pill: pulsing red dot, "Listening…", "Release to send".
 - White "Newest ▼" chip when scrolled up in a long conversation.
+- In a side chat: a floating white pill at the top-left with a blue dot and the
+  side chat's title, and the top header card shows that title over a blue
+  "side chat" subtitle instead of "Muse / online".
+- Chat picker sheet (press `B`): "Chats" header with a refresh indicator,
+  rounded white rows for "New side chat", the main chat and every side chat
+  (title, unread blue dot / pinned amber dot, "Current" tag on the open one),
+  blue outline on the selected row, thin scrollbar, and an
+  "A open • B back • Drag to scroll" footer. Loading, error and empty states
+  are shown inline.
 
 ### Sideways mode (screen rotation)
 
@@ -202,8 +213,8 @@ send the take to Muse as a voice note. With the screens rotated sideways
   and the input pill shows "Release to send".
 - On release the take is trimmed (last 80 ms, so the shoulder-button click
   doesn't end the note) and posted to `POST /chat/stream` as
-  `{"message":"<plain-text voice instruction>","output_modality":"text","items":[{"type":"file","mime_type":"audio/wav","filename":"voice_note.wav","data_base64":"…"}]}`
-  — the same body the ESP32 gadget sends. Audio is 16-bit mono PCM from the
+  `{"message":"<plain-text voice instruction>","output_modality":"text","session_id":"<active side chat, when in one>","items":[{"type":"file","mime_type":"audio/wav","filename":"voice_note.wav","data_base64":"…"}]}`
+  — the same body the ESP32 gadget sends (plus `session_id` when a side chat is open). Audio is 16-bit mono PCM from the
   3DS mic's 16 kHz mode (`MICU_SAMPLE_RATE_16360`, 16364.479 Hz actual), wrapped
   in a 44-byte RIFF/WAVE header with exact sizes and base64-encoded; bodies
   over 60 KB are uploaded in 16 KiB body chunks on the same stream as text chat.
@@ -215,16 +226,46 @@ send the take to Muse as a voice note. With the screens rotated sideways
   automatically at 15 s and sends what it has (ring buffer holds ~18 s). If no
   reply arrives within 60 s the turn is abandoned locally with a message.
 
+### Side chats
+
+Muse keeps "side chats" (threads) next to the main conversation. The 3DS
+client can browse them and chat in any of them:
+
+- Press `B` while connected to open the bottom-screen chat picker. The list
+  comes from `GET /api/session/list?include_peer_sidechats=true` (newest first,
+  main chat at the top; unread/pinned flags come from the server). Navigate
+  with the D-pad / Circle Pad / C-Stick (hold to repeat), open with `A` or by
+  tapping a row, scroll long lists by dragging, close with `B`.
+- Switching chats calls `POST /chat/subscribe` with that chat's `session_id`
+  (empty body for the main chat), then replays the last 20 messages from
+  `GET /chat/history?limit=20&session_id=…` into the bubbles (only
+  `message.user` / `message.assistant` rows; `[image:…]` / `[file:…]`
+  placeholders are stripped). If a side chat disappeared server-side the link
+  falls back to the main chat.
+- "New side chat" generates a fresh UUID `session_id` locally and shows a
+  "New side chat / Type a message to start it" empty state. The first message
+  sent (`POST /chat/stream` with `"session_id":"<uuid>"`) creates the thread on
+  the server (the ack reports `is_thread: true` and the same id), the link then
+  subscribes to it, and the header title switches to your first message (the
+  server's generated title replaces it on the next list refresh).
+- Text (`A`) and voice notes (`L`/`R`) both go to the active chat: the voice
+  body gains `"session_id":"…"` next to `items` when a side chat is open.
+  Replies stream into whichever chat is on screen; switching chats cancels an
+  in-flight turn and closes the old subscription cleanly.
+
 ## Controls
 
 - `A` — type a message (software keyboard) / start sign-in when signed out
+- `B` — open the chat picker (side chats); in the picker: `A` opens the
+  selected chat, `B` closes, up/down navigates (hold repeats), touch taps a row
+  or drags to scroll
 - `L` / `R` — hold to record a voice note, release to send it
 - `X` — reconnect
 - `Y` — forget cookie and sign in again
 - `SELECT` — rotate both screens 90 degrees (upright / clockwise / counter-clockwise); turns auto-rotate off if it was on
 - `ZL` — toggle auto-rotate (screens follow how the console is held, via the motion sensor)
 - `D-pad` / `C-pad` / `C-stick` up-down — scroll the chat (hold to repeat); `RIGHT` — jump to newest
-- Touch screen — drag the conversation to scroll back; tap the "Newest ▼" chip to jump to the latest message
+- Touch screen — drag the conversation to scroll back; tap the "Newest ▼" chip to jump to the latest message; in the picker, tap a chat to open it or drag to scroll
 - `START` — exit
 
 ## Colours
@@ -294,7 +335,8 @@ Frames are written to `tools/ui_preview/out/*.png` (top screen above bottom
 screen). `python tools/make-screenshots.py` then composes the README images in
 `docs/screenshots/` (console mockups, shadows, hero banner) from those frames.
 Scenarios: `signin`, `home`, `thinking`, `chat`, `recording`, `voice`,
-`offline`, `autorotate`, plus rotated variants `*_cw` and `*_ccw`. Each rotated scenario also gets a
+`offline`, `autorotate`, `side_chat`, `picker`, `new_side`, plus rotated
+variants `*_cw` and `*_ccw`. Each rotated scenario also gets a
 `*_held.png` showing the screens as the player sees them while holding the
 console sideways (both panels upright, side by side). The preview stub mirrors
 citro2d's view matrix (`C2D_ViewReset` / `C2D_ViewTranslate` /
@@ -310,8 +352,17 @@ citro2d's view matrix (`C2D_ViewReset` / `C2D_ViewTranslate` /
   `top = 1 - y/H`, `bottom = 1 - (y+h)/H`. If `top < bottom`, citro2d treats
   the subtexture as rotated 90 degrees CCW (`Tex3DS_SubTextureRotated`), which
   scrambles glyphs. The preview stub mirrors this logic.
+- citro2d's depth test lets higher `z` win regardless of draw order, and text
+  images are drawn at `z = 0.5` above solid fills at `z = 0`. On hardware a
+  later solid fill therefore cannot hide earlier text. Overlays that must cover
+  message text (the "Newest" chip, the side-chat chip, the top scrim and the
+  toast) raise the shared `s_z` layer to `0.5` before drawing; the chat picker
+  sheet skips drawing the chat underneath entirely, and only draws rows that fit
+  fully between its header and footer bars. The host preview ignores z, so this
+  only shows up in the emulator.
 
-Status: M0 probe passed (TLS 1.3 + HTTPS on Azahar). App builds, boots with the
-citro2d UI, LAN sign-in page works, invalid cookie is rejected with HTTP 401 and
-the app returns to the sign-in screen. The authenticated gateway/Noise/chat path
-is implemented but not yet exercised against a live account.
+Status: app builds and boots with the citro2d UI, LAN sign-in page works, invalid
+cookie is rejected with HTTP 401 and the app returns to the sign-in screen. The
+authenticated gateway/Noise/chat path has been exercised live on Azahar: main
+chat streaming, voice notes, chat scrolling, side-chat listing/switching with
+history replay, and creating a new side chat from its first message.

@@ -513,6 +513,54 @@ int main(int argc, char **argv)
     render_rot("autorotate_cw", &st, 2400, 1);
     render_rot("autorotate_ccw", &st, 2400, 2);
 
+    // 7. side chat active: title in the top header, chip on the chat
+    ui_chat_picker_close();
+    ui_chat_set_loading(0);
+    ui_chats_set(NULL, 0, 0, 1);
+    ui_chat_set_active("b073eb21-90d0-428c-871a-cc53979f7595",
+                       "Plan Christmas gifts for Nicky", 1, 0);
+    begin_state(&st, MUSE_STATUS_READY, "online", 1, 0, 1);
+    snprintf(st.last_log, sizeof(st.last_log), "link.register ok");
+    ui_history_push(0, "Any ideas for a cozy gift under $40?");
+    ui_history_push(1, "A warm blanket and a fancy hot chocolate kit would be lovely.");
+    render("side_chat", &st, 1500);
+    render_rot("side_chat_cw", &st, 1500, 1);
+    render_rot("side_chat_ccw", &st, 1500, 2);
+
+    // 8. chat picker sheet open
+    {
+        ui_chat_item_t items[6];
+        memset(items, 0, sizeof(items));
+        items[0].is_new = 1;
+        snprintf(items[0].title, sizeof(items[0].title), "New side chat");
+        items[1].is_main = 1;
+        snprintf(items[1].title, sizeof(items[1].title), "Start chat with Muse");
+        snprintf(items[2].id, sizeof(items[2].id), "b073eb21-90d0-428c-871a-cc53979f7595");
+        snprintf(items[2].title, sizeof(items[2].title), "Plan Christmas gifts for Nicky");
+        items[2].is_current = 1;
+        items[3].unread = 1;
+        snprintf(items[3].id, sizeof(items[3].id), "07c189a2-a453-4296-ada1-6b7b89b2d9f8");
+        snprintf(items[3].title, sizeof(items[3].title), "Find the latest software version");
+        items[4].pinned = 1;
+        snprintf(items[4].id, sizeof(items[4].id), "ed9e4d1a-8e5b-4d44-960d-bbaa5fd824f9");
+        snprintf(items[4].title, sizeof(items[4].title),
+                 "A very long side chat title that has to be truncated with an ellipsis");
+        ui_chats_set(items, 5, 0, 1);
+        ui_chat_picker_open();
+        render("picker", &st, 1700);
+        render_rot("picker_cw", &st, 1700, 1);
+        render_rot("picker_ccw", &st, 1700, 2);
+        ui_chat_picker_close();
+    }
+
+    // 9. brand-new side chat (empty state)
+    ui_chat_set_active("11111111-2222-3333-4444-555555555555", "New side chat", 1, 1);
+    begin_state(&st, MUSE_STATUS_READY, "online", 1, 0, 1);
+    render("new_side", &st, 1900);
+    render_rot("new_side_cw", &st, 1900, 1);
+    ui_chat_set_active("", "Main chat", 0, 0);
+    ui_chats_set(NULL, 0, 0, 1);
+
     ui_shutdown();
     return 0;
 }
