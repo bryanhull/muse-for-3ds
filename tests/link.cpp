@@ -41,7 +41,29 @@ void net_close(int) {}
 int mbedtls_hardware_poll(void*,unsigned char* p,size_t n,size_t* out) {
     static int seq=0; memset(p,++seq,n); *out=n; return 0;
 }
-int https_request(const char*,const char*,const char*,const char*const*,const char*,size_t,http_response_t*) { std::abort(); }
+static int requests;
+int https_request(const char*host,const char*method,const char*path,const char*const*headers,
+                  const char*body,size_t,http_response_t*resp) {
+    if(strcmp(host,"api.muse.ai")) std::abort();
+    ++requests;
+    const char *reply="{}";
+    resp->status=200;
+    if (!strcmp(path,"/fetch_vms") && !strcmp(method,"GET")) {
+        if (!strcmp(headers[0],"Authorization: Bearer first")) resp->status=401;
+        else if (!strcmp(headers[0],"Authorization: Bearer changed")) reply=R"({"vm_list":[
+          {"vm_id":"other","default":true,"vm_auth_token":"wrong"},
+          {"vm_id":"target","vm_auth_token":"selected"}]})";
+        else std::abort();
+    } else if (!strcmp(path,"/device_token/refresh") && !strcmp(method,"POST")) {
+        if (!strstr(body,"gadget-123456")) std::abort();
+        if (!strcmp(headers[0],"Authorization: Bearer hatch_refresh:second"))
+            reply=R"({"payload":{"access_token":"changed","refresh_token":"replacement"}})";
+        else resp->status=401;
+    } else std::abort();
+    resp->body=const_cast<char*>(reply);
+    resp->body_len=strlen(reply);
+    return 0;
+}
 void http_response_free(http_response_t*) {}
 int http_url_encode(const char*,char*,size_t) { std::abort(); }
 int tls_connect(tls_t*,int,const char*) { std::abort(); }
@@ -155,6 +177,32 @@ int main() {
     l->phase_start-=15001;
     check("expired handshake resets connection",muse_connect(err,sizeof(err))<0 &&
           l->phase==Link::Phase::Session);
+    std::string sample=R"({"node_id":"gadget-123456","access_token":"first","refresh_token":"hatch_refresh:second","preferred_vm_id":"target","sdk_token":"mgst_)";
+    sample+=std::string(43,'A')+"\"}";
+    check("malformed gadget state refused",muse_import("{}",1,1)<0);
+    check("confirmed device import",!muse_import(sample.c_str(),1,1) && muse_has_credentials());
+    check("existing pairing cannot be shadowed by LAN",muse_import("{\"session\":\"ABCDEFGHIJKLMNOP\"}",0,0)<0);
+
+    check("read device without using web session",muse_connect(err,sizeof err)==MUSE_CONNECT_PENDING &&
+          l->phase==Link::Phase::Fetch && requests==0);
+    check("401 requests a refresh",muse_connect(err,sizeof err)==MUSE_CONNECT_PENDING &&
+          l->phase==Link::Phase::Refresh);
+    check("rotate and select the paired VM",muse_connect(err,sizeof err)==MUSE_CONNECT_PENDING &&
+          muse_connect(err,sizeof err)==MUSE_CONNECT_PENDING && l->phase==Link::Phase::Dial &&
+          !strcmp(l->vm_id,"target") && !strcmp(l->token,"selected"));
+    char path[128];
+    check("device upgrade URL has no bearer",!build_upgrade_path(l,path,sizeof path) &&
+          !strcmp(path,"/v1/noise?vm_id=target"));
+    Device saved{};
+    check("replacement pair persisted",saved.load()==1 && !strcmp(saved.refresh,"replacement"));
+    check("revoked refresh requires new approval",saved.rotate()==401);
+    check("interrupted rename recovers last pairing",!rename("device.json","device.json.bak") &&
+          saved.load()==1 && !strcmp(saved.refresh,"replacement"));
+    check("forget removes device credentials",!Device::forget() && saved.load()==0);
+    check("LAN never accepts a header as a session",muse_import("{\"session\":\"1234567890123456\\r\\nInjected\"}",0,0)<0);
+    check("one-launch LAN session stays in memory",!muse_import("{\"session\":\"ABCDEFGHIJKLMNOP\"}",0,0) &&
+          muse_has_credentials());
+    memset(once,0,sizeof once);
     muse_disconnect(); delete g_link; g_link=nullptr;
     printf("link assertions failed: %d\n",failures);
     return failures?1:0;

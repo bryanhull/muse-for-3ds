@@ -15,7 +15,7 @@ All shots are rendered from `source/ui.c` itself at the 3DS's native
 400x240 / 320x240 screens (via the host preview harness, dressed up by
 `tools/make-screenshots.py`).
 
-| SD card setup | Home | Chat |
+| Sign in | Home | Chat |
 | --- | --- | --- |
 | ![Sign-in instructions](docs/screenshots/signin.png) | ![Home screen with Jolly](docs/screenshots/home.png) | ![Chat with a streaming reply](docs/screenshots/chat.png) |
 | **Push-to-talk** — hold `L`/`R` to record a voice note | **Sideways mode** — hold the console sideways, `L`/`R` under your thumbs | **Auto-rotate** — `ZL` lets the screens follow how you hold it |
@@ -71,26 +71,30 @@ Needs custom firmware (Luma3DS): either the Homebrew Launcher (`.3dsx`) or FBI
    remote install). Needs Luma3DS signature patches (default in current Luma3DS).
 3. "Muse" then appears on the home menu (title ID `0x0FC1A6`).
 
-### Sign in and SD card files
+### Three ways to sign in
 
-1. On a trusted computer, sign in to muse.ai. In the browser's developer tools,
-   open site storage for muse.ai and copy only the value of `hatch_sess`.
-   This is a reusable account secret. Keep it out of messages, screenshots and Git.
-2. With the application closed, create a `muse` directory at the SD card root
-   or under Azahar's `sdmc`. Save the raw value in a plain text file.
-   Choose **one** of the following files.
-   - `once.txt` is consumed before connecting. The session stays in memory
-     for retries until exit. This does not revoke the browser session or
-     securely erase the file. A separate `cookie.txt` would persist.
-   - `cookie.txt` keeps the session across launches in plaintext.
-3. Launch Muse. The old QR code and local HTTP server have been removed.
-   Press `X` to reconnect. A rejected web session requires a fresh cookie.
-   After a network interruption the app retries with increasing delays.
-   The client handles input between connection stages. Individual web
-   requests, DNS, TCP, TLS, upgrades and writes can still stall the UI.
-4. Press `Y` to forget credentials, avatar, conversation state and local log.
-   Check for deletion errors. Keep the SD card private. Device identity
-   (`node_id.txt`) and rotation settings are separate from chat history.
+See the **[sign-in guide](SIGN-IN.md)** for installation, pairing and privacy details.
+Use the D-pad and `A` or tap an option. `B` cancels. A saved login reconnects
+automatically. `Y` forgets local account data and returns to the menu.
+
+| Method | Setup |
+| --- | --- |
+| **Pair with Muse** (experimental) | Approve a new gadget in the Muse phone app using a one-time Bluetooth LE Linux helper and your personal SDK token. Transfer the device credentials to the 3DS, which then connects over Wi-Fi independently. |
+| **Connect over LAN** | Use the local browser or Python companion to encrypt your own manually supplied Muse web session. Choose one launch or save on SD. |
+| **Use SD card** | Load `muse/once.txt` for one launch or `muse/cookie.txt` across launches. |
+
+| Scan in the companion | Compare the codes on both devices |
+| --- | --- |
+| ![Synthetic pairing example](docs/screenshots/pair.png) | ![LAN confirmation](docs/screenshots/confirm.png) |
+
+The Muse iOS app handles Bluetooth approval on the helper. Only the companion
+scans the console QR. No direct phone-only approval is implemented. Never share
+a real QR, key or session. Stored credentials are plaintext on SD. The console
+accepts an encrypted packet only during explicit setup and requires local approval.
+
+Press `X` to reconnect after an interruption. The client retries with
+increasing delays. Individual web requests, DNS, TCP, TLS, upgrades and writes
+can still stall the UI.
 
 ### Reader, choices and sleep
 
@@ -119,6 +123,8 @@ chats or forgetting the account clears the draft.
 ### Hardware checklist
 
 - [ ] Verify startup with no credentials, both file modes and a refused session.
+- [ ] Pair with an iPhone and Linux helper. Disconnect the helper, restart and renew the device session.
+- [ ] Test LAN scanning, manual key entry, cancellation, timeout and both save choices.
 - [ ] Test main and side chats, new threads, interrupted sends and sleep recovery.
 - [ ] Check B cancels recording, release sends once and the 15-second limit works.
 - [ ] Check long answers, touch targets and rotation in both directions.
@@ -133,7 +139,7 @@ Top screen (light app canvas `#FFFFFF` -> `#F7F7F8`)
   its top edge and "Muse" + a status subtitle such as
   "is responding…" (center), white status pill (Online / Thinking / Listening /
   Connecting / Offline / Sign in) with a coloured dot (right).
-- Sign-in instructions explain the SD card files.
+- The sign-in menu offers device pairing, encrypted LAN transfer and SD setup.
 - Home: full-body Jolly (or your Muse avatar) standing on a soft shadow,
   bobbing gently and waving (bouncy with a faint blue halo while Muse is
   thinking or listening), wordmark, "for Nintendo 3DS", a hint line; errors are
@@ -260,14 +266,14 @@ client can browse them and chat in any of them:
 
 ## Controls
 
-- `A` — type a message (software keyboard) / check SD credentials when signed out
+- `A` — type a message (software keyboard) / open the selected setup method when signed out
   (tapping the input pill on the touch screen does the same)
 - `B` — open the chat picker (side chats); in the picker: `A` opens the
   selected chat, `B` closes, up/down navigates (hold repeats), touch taps a row
   or drags to scroll
 - `L` / `R` — hold to record a voice note, release to send it
 - `X` — reconnect
-- `Y` — forget cookie and sign in again
+- `Y` — forget local account data and sign in again
 - `SELECT` — rotate both screens 90 degrees (upright / clockwise / counter-clockwise); turns auto-rotate off if it was on
 - `ZL` — toggle auto-rotate (screens follow how the console is held, via the motion sensor)
 - `D-pad` / `C-pad` / `C-stick` up-down — scroll the chat (hold to repeat); `RIGHT` — jump to newest
@@ -339,7 +345,7 @@ include/  net.h tls.h http.h ws.h muse_link.h signin_server.h platform.h
           ui_logo.h (generated by tools/make-logo.py) voice.h motion.h
 source/   net.c tls.c http.c ws.c muse_link.cpp speech.c main.c
           sys_platform.c ui.c avatar.c voice.c motion.c
-third_party/ mbedtls cjson noise_core stb speech
+third_party/ mbedtls cjson noise_core stb speech qrcode jsqr
 resources/ icon.png banner.png banner.wav muse-logo.svg (official Muse mark)
 tools/    make-font.py  (glyph atlas -> include/ui_atlas.h)
           make-logo.py  (Muse squiggle mark -> include/ui_logo.h)
@@ -392,6 +398,10 @@ citro2d's view matrix (`C2D_ViewReset` / `C2D_ViewTranslate` /
   only shows up in the emulator.
 
 ## Verification and licensing
+
+Run `bash tests/transfer.sh` from the checkout on Linux with a C compiler,
+Python 3, cryptography and Node.js 24. This tests synthetic Python and browser
+packets against the C receiver using local socket pairs.
 
 Pushes to main and pull requests run offline protocol, rendering, input and speech
 checks plus a clean devkitARM build. Manually running the workflow also

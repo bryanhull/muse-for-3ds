@@ -19,7 +19,7 @@ def main():
         print("Checkout", subprocess.check_output(["git","-C",str(root),"rev-parse","HEAD"],text=True).strip(), flush=True)
     zig = [str(Path(args.zig).resolve())] if args.zig else [sys.executable, "-m", "ziglang"]
     include = ["-I"+str(root/name) for name in (".","include","tools/ui_preview/stub_include","third_party/cjson",
-        "third_party/mbedtls/include","third_party/noise_core/include")]
+        "third_party/qrcode/src","third_party/mbedtls/include","third_party/noise_core/include")]
     failed = []
     with tempfile.TemporaryDirectory(prefix="muse-check-") as temp:
         d = Path(temp)
@@ -33,11 +33,13 @@ def main():
             if group=="link":
                 build("cc","-std=gnu11","-O1","-c",root/"third_party/cjson/cJSON.c","-o","cjson.o")
                 build("c++","-std=c++17","-O1","-fno-rtti","-fno-exceptions",*include,HERE/"link.cpp",
-                      root/"third_party/noise_core/src/Status.cpp","cjson.o","-o",exe)
+                      root/"third_party/noise_core/src/Status.cpp",root/"source/device.cpp",
+                      '-DMUSE_DEVICE_FILE="device.json"', "cjson.o","-o",exe)
             else:
                 extras = [root/"third_party/mbedtls/library"/(x+".c") for x in ("base64","constant_time","sha1","platform_util")] if group=="framing" else []
+                if group in ("render","ptt"): extras.append(root/"third_party/qrcode/src/qrcode.c")
                 build("cc","-std=gnu11","-O2",*include,HERE/(group+".c"),*extras,"-lm","-o",exe)
-            for mode in ([[],["failure"],["normal"],["logout"],["fallback"]] if group=="ptt" else [[]]):
+            for mode in ([[],["failure"],["normal"],["logout"],["fallback"],["setup"]] if group=="ptt" else [[]]):
                 test = subprocess.run([str(exe),*mode],cwd=d)
                 if test.returncode:
                     failed.append(" ".join([group,*mode]))

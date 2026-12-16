@@ -25,6 +25,20 @@ jobs:
           name: preview
           path: tools/ui_preview/out/*.png
           if-no-files-found: error
+  transfer:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+      - run: python -m pip install cryptography
+      - run: bash tests/transfer.sh
   native:
     runs-on: ubuntu-latest
     steps:
@@ -49,7 +63,7 @@ jobs:
           if-no-files-found: error
   cia:
     if: github.event_name == 'workflow_dispatch'
-    needs: [native, offline]
+    needs: [native, offline, transfer]
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v6

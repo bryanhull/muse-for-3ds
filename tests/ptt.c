@@ -67,11 +67,11 @@ void avatar_on_connected(const char*v){}
 void avatar_on_fetched(const uint8_t*j,size_t n,int64_t t){}
 int net_init(void){return 0;}
 void net_exit(void){}
-int net_local_ip(char*out,size_t cap){return 0;}
 uint32_t net_now_ms(void){return 500*frame;}
-int signin_server_start(int port){return 0;}
-int signin_server_poll(void){return 0;}
-void signin_server_stop(void){}
+void setup_stop(setup_view *v){v->screen=SETUP_MENU;}
+int setup_start(setup_view *v,uint32_t now){v->screen=SETUP_WAIT;return 0;}
+int setup_accept(setup_view *v,int save){return 0;}
+int setup_poll(setup_view *v,uint32_t now){return 0;}
 void muse_link_set_callbacks(const muse_callbacks_t *cb){}
 int muse_cookie_load(char *out,size_t cap){return 1;}
 int muse_connect(char*err,size_t cap){on_status(MUSE_STATUS_READY,"online");return 0;}
@@ -104,6 +104,33 @@ int muse_send_voice(const int16_t *pcm,size_t samples) {
 }
 int main(int argc,char**argv) {
    const char *mode = argc>1 ? argv[1] : "picker";
+   if (!strcmp(mode,"setup")) {
+       setup_view *v=&g_ui.setup;
+       setup_input(KEY_A,0);
+       if (v->option!=SETUP_GADGET || v->screen!=SETUP_WAIT) return 1;
+       setup_input(KEY_B,1);
+       if (v->screen!=SETUP_MENU) return 1;
+       setup_input(KEY_DOWN,2);
+       setup_input(KEY_A,3);
+       if (v->option!=SETUP_LAN || v->screen!=SETUP_WAIT) return 1;
+       setup_input(KEY_B,4);
+       setup_input(KEY_DOWN,5);
+       setup_input(KEY_A,6);
+       if (v->option!=SETUP_SD || v->screen!=SETUP_CARD) return 1;
+       puts("PASS three setup options and back navigation");
+       setup_input(KEY_B,7);
+       for (int j=0;j<3;j++) {
+           int y=54+57*j;
+           ui_set_rotation(0);
+           if (ui_setup_tap(v,100,y)!=j) return 1;
+           ui_set_rotation(1);
+           if (ui_setup_tap(v,y+40,139)!=j) return 1;
+           ui_set_rotation(2);
+           if (ui_setup_tap(v,319-y-40,100)!=j) return 1;
+       }
+       puts("PASS all setup touch targets rotate with the screen");
+       return 0;
+   }
    if (!strcmp(mode,"fallback")) {
        resume_side=1;
        strcpy(draft,"side draft");

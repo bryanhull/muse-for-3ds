@@ -142,7 +142,7 @@ Startup and control flow in `source/main.c`:
    write mode, `avatar_init()` (load cached avatar or fall back to Jolly),
    `platform_init()`, `voice_init()`, load `sdmc:/muse/autorotate.txt`, enable
    the accelerometer if auto-rotate was on, register link callbacks, `net_init()`.
-2. Check `once.txt` then `cookie.txt`. Consume a valid one-launch file before
+2. Check `device.json`, then `once.txt` then `cookie.txt`. Consume a valid one-launch file before
    authentication. Clear account state on explicit web session rejection.
 3. Main loop while `aptMainLoop()`: scan input, handle rotation/auto-rotate,
    route keys and touch to the chat picker or chat view, pump the link, draw both screens with `ui_draw()`.
@@ -152,7 +152,11 @@ Startup and control flow in `source/main.c`:
 
 Sign-in and connection chain:
 
-- SD file setup is described in README.md. Never log session values.
+- See SIGN-IN.md for the three setup methods. Never log QR material, device
+  credentials, session values or confirmation codes. Run `bash tests/transfer.sh`
+  on Linux for changes to either companion, encryption or socket framing.
+- The Linux companion pairs only. `source/device.cpp` fetches VMs and rotates
+  tokens using the gadget API. Keep the bearer out of device upgrade URLs.
 - Web chain (`muse_web_signin`): `GET https://muse.ai/api/session` with
   `Cookie: hatch_sess=<cookie>` returns `vm_id` and `endpoint_url`; then
   `POST https://muse.ai/api/hatch/token` with JSON
@@ -195,7 +199,7 @@ Threading, state and ownership:
 | `source/muse_link.cpp` | Web chain, gateway dial, Noise streams, link-control, chat events, voice upload, side chats, avatar fetch, cookie/node-id persistence. | Largest and most stateful file. Reset/cancel old streams before opening replacements. |
 | `include/muse_link.h` | Public link API, status enum, callbacks, chat/voice/avatar constants. | C-compatible header; keep `MUSE_COOKIE_MAX` at 2048 or larger. |
 | `source/net.c`, `include/net.h` | SOC init/exit, DNS, TCP connect, timed read/write, local IP, monotonic `net_now_ms()`. | `net_read_some` returns 0 on timeout, -1 on error/close. |
-| `source/tls.c`, `include/tls.h` | mbedTLS client with required certificate verification and CA chain from `ca_certs.h`. | `read_timeout_ms` bounds socket reads so `muse_poll(16)` does not freeze the UI. Never disable `MBEDTLS_SSL_VERIFY_REQUIRED`. |
+| `source/tls.c`, `include/tls.h` | mbedTLS client with required certificate verification and CA chain from `ca_certs.h`. | `read_timeout_ms` bounds socket reads so `muse_poll(3)` does not freeze the UI. Never disable `MBEDTLS_SSL_VERIFY_REQUIRED`. |
 | `source/http.c`, `include/http.h` | Minimal HTTPS/1.1 client, one request per fresh connection; handles `Content-Length` and chunked responses; URL encoding. | Used for the web chain only. Not a general streaming client. |
 | `source/ws.c`, `include/ws.h` | RFC 6455 masked client, ping, fragmented-message assembly, resumable partial frames. | Timeout must return 0 and preserve partial data, not report a close. Receive cap `WS_RX_CAP` = 160 KiB. |
 | `source/speech.c` | Local reader playback. | Stop DSP before microphone capture. |
@@ -352,11 +356,11 @@ Controls (must stay in sync with `README.md`):
 
 | Input | Action |
 |---|---|
-| `A` | Compose and send a message; when signed out, check SD credentials |
+| `A` | Compose and send a message; when signed out, choose setup method |
 | `B` | Open chat picker (side chats); in picker, `A` opens, `B` closes |
 | `L` / `R` (hold) | Record a voice note while connected and not thinking; release sends |
 | `X` | Reconnect |
-| `Y` | Forget cookie and return to sign-in |
+| `Y` | Forget local account data and return to sign-in |
 | `SELECT` | Cycle manual rotation (upright -> CW -> CCW); turns auto-rotate off first if on |
 | `ZL` | Toggle accelerometer auto-rotate |
 | D-pad / Circle Pad / C-stick up-down | Scroll chat or picker, with hold-to-repeat; right jumps to newest |
@@ -382,6 +386,7 @@ On hardware, `sdmc:/` is the SD card root; on Azahar it is
 
 | File | Written by | Format / purpose |
 |---|---|---|
+| `device.json` | `device.cpp` | Private gadget pairing. Never share the record, backup or temporary copy. |
 | `once.txt` | User | Session value consumed before network setup. |
 | `cookie.txt` | User | Raw `hatch_sess` value, no `hatch_sess=` prefix or `;` suffix. Delete to force sign-in. |
 | `node_id.txt` | `muse_link.cpp` | Persistent gadget node UUID (generated if absent/invalid). |
