@@ -256,6 +256,7 @@ client can browse them and chat in any of them:
 ## Controls
 
 - `A` — type a message (software keyboard) / start sign-in when signed out
+  (tapping the input pill on the touch screen does the same)
 - `B` — open the chat picker (side chats); in the picker: `A` opens the
   selected chat, `B` closes, up/down navigates (hold repeats), touch taps a row
   or drags to scroll
@@ -265,7 +266,7 @@ client can browse them and chat in any of them:
 - `SELECT` — rotate both screens 90 degrees (upright / clockwise / counter-clockwise); turns auto-rotate off if it was on
 - `ZL` — toggle auto-rotate (screens follow how the console is held, via the motion sensor)
 - `D-pad` / `C-pad` / `C-stick` up-down — scroll the chat (hold to repeat); `RIGHT` — jump to newest
-- Touch screen — drag the conversation to scroll back; tap the "Newest ▼" chip to jump to the latest message; in the picker, tap a chat to open it or drag to scroll
+- Touch screen — tap the input pill ("A Message") to open the keyboard and type; drag the conversation to scroll back; tap the "Newest ▼" chip to jump to the latest message; in the picker, tap a chat to open it or drag to scroll
 - `START` — exit
 
 ## Colours

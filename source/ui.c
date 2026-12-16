@@ -161,6 +161,16 @@ static float s_pick_touch_x; // last touch position (release reports 0,0)
 static float s_pick_touch_y;
 static float s_pick_touch_scroll0;
 
+// Touch state for the chat area, the "Newest" chip and the input pill.
+static int s_touch_on;      // touch started on the chat (drag scroll)
+static int s_touch_chip;    // touch started on the "Newest" chip (tap)
+static float s_touch_y0;
+static float s_touch_scroll0;
+static int s_touch_input;       // finger is down on the input pill
+static float s_touch_input_x0;  // where the pill touch started (tap check)
+static float s_touch_input_y0;
+static int s_input_tap;         // pending input-pill tap for ui_take_input_tap()
+
 static float picker_list_y(void)
 {
     return PICK_HEADER_H + PICK_TOP_PAD;
@@ -285,6 +295,9 @@ void ui_chat_picker_open(void)
     s_picker_has_choice = 0;
     s_pick_repeat_dir = 0;
     s_pick_touch_on = 0;
+    s_touch_input = 0;
+    s_touch_on = 0;
+    s_touch_chip = 0;
     int sel = -1;
     for (int i = 0; i < s_chat_n; i++) {
         if (s_chats[i].is_current) {
@@ -1449,13 +1462,19 @@ static void draw_recording_bubble(float top, unsigned now_ms)
     text_draw(F_SMALL, x + w - tw - 10, top + (h - font_lh(F_SMALL)) / 2, COL_DIM, 1.0f, label);
 }
 
+// Input pill geometry (shared by draw_input_bar and the touch hit test).
+#define INPUT_PAD_X 8.0f
+#define INPUT_BAR_GAP 2.0f
+#define INPUT_BAR_H 30.0f
+
 static void draw_input_bar(const ui_state_t *st, unsigned now_ms)
 {
-    float px = 8, py = chat_view_h() + 2, pw = bot_w() - 16, ph = 30;
+    float px = INPUT_PAD_X, py = chat_view_h() + INPUT_BAR_GAP;
+    float pw = bot_w() - INPUT_PAD_X * 2.0f, ph = INPUT_BAR_H;
 
-    // floating white input pill with soft shadow
+    // floating white input pill with soft shadow (slightly shaded while held)
     soft_shadow(px, py, pw, ph, 15);
-    rrect(px, py, pw, ph, 15, COL_SURFACE);
+    rrect(px, py, pw, ph, 15, s_touch_input ? COL_SURFACE2 : COL_SURFACE);
 
     if (st->recording) {
         // live recording pill: pulsing red dot, "Listening…", release hint
@@ -1899,11 +1918,6 @@ int ui_handle_input(unsigned keys_down, unsigned keys_held, unsigned now_ms)
 #define NEWEST_CHIP_H 22.0f
 #define NEWEST_CHIP_Y 8.0f
 
-static int s_touch_on;      // touch started on the chat (drag scroll)
-static int s_touch_chip;    // touch started on the "Newest" chip (tap)
-static float s_touch_y0;
-static float s_touch_scroll0;
-
 // Touch while the picker sheet is open: drag scrolls the list, a tap on a row
 // selects and chooses it.
 static void picker_touch(int down, int held, int up, float u, float v)
@@ -1979,12 +1993,22 @@ void ui_handle_touch(int down, int held, int up, int px, int py)
         return;
     }
 
+    // Input pill rect (same geometry as draw_input_bar).
+    float ix = INPUT_PAD_X, iy = chat_view_h() + INPUT_BAR_GAP;
+    float iw = bot_w() - INPUT_PAD_X * 2.0f, ih = INPUT_BAR_H;
+
     if (down) {
         s_touch_on = 0;
         s_touch_chip = 0;
+        s_touch_input = 0;
         float chip_x = bot_w() - NEWEST_CHIP_W - 10.0f;
-        if (s_scroll_up > 1.0f && u >= chip_x && u <= chip_x + NEWEST_CHIP_W &&
-            v >= NEWEST_CHIP_Y - 4.0f && v <= NEWEST_CHIP_Y + NEWEST_CHIP_H + 4.0f) {
+        if (u >= ix - 6.0f && u <= ix + iw + 6.0f && v >= iy - 6.0f && v <= iy + ih + 6.0f) {
+            // Tap on the input pill: opens the composer on release, like A.
+            s_touch_input = 1;
+            s_touch_input_x0 = u;
+            s_touch_input_y0 = v;
+        } else if (s_scroll_up > 1.0f && u >= chip_x && u <= chip_x + NEWEST_CHIP_W &&
+                   v >= NEWEST_CHIP_Y - 4.0f && v <= NEWEST_CHIP_Y + NEWEST_CHIP_H + 4.0f) {
             s_touch_chip = 1;
             s_touch_on = 1;
         } else if (v < chat_view_h() && s_scroll_max > 0.0f) {
@@ -1993,6 +2017,19 @@ void ui_handle_touch(int down, int held, int up, int px, int py)
             s_touch_on = 1;
             s_touch_y0 = v;
             s_touch_scroll0 = s_scroll_up;
+        }
+        return;
+    }
+
+    if (s_touch_input) {
+        if (held) {
+            // Sliding off the pill cancels the tap.
+            if (u < ix - 14.0f || u > ix + iw + 14.0f ||
+                v < iy - 14.0f || v > iy + ih + 14.0f)
+                s_touch_input = 0;
+        } else if (up) {
+            s_input_tap = 1;
+            s_touch_input = 0;
         }
         return;
     }
@@ -2022,6 +2059,13 @@ void ui_handle_touch(int down, int held, int up, int px, int py)
         s_touch_on = 0;
         s_touch_chip = 0;
     }
+}
+
+int ui_take_input_tap(void)
+{
+    int t = s_input_tap;
+    s_input_tap = 0;
+    return t;
 }
 
 // --- picker keys ------------------------------------------------------------

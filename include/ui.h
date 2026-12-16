@@ -41,8 +41,15 @@ int ui_handle_input(unsigned keys_down, unsigned keys_held, unsigned now_ms);
 
 // Touch-screen input on the bottom screen, in physical screen pixels
 // (px 0..319, py 0..239); down/held/up mirror the KEY_TOUCH edges. Dragging
-// scrolls the chat; tapping the "Newest" chip jumps back to the latest message.
+// scrolls the chat; tapping the "Newest" chip jumps back to the latest message;
+// tapping the input pill ("A Message") queues a compose request (see
+// ui_take_input_tap).
 void ui_handle_touch(int down, int held, int up, int px, int py);
+
+// Returns 1 once after the player taps the input pill on the touch screen, so
+// the caller can open the composer just like pressing A. The flag is cleared
+// by the call.
+int ui_take_input_tap(void);
 
 // Screen rotation for holding the console sideways (L/R under the thumbs):
 // 0 = upright, 1 = rotated 90 deg clockwise (console turned clockwise, top

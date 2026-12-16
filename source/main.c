@@ -313,6 +313,30 @@ static int ask_input(char *out, size_t cap)
     return 1;
 }
 
+// Open the software keyboard and send whatever the player typed. Shared by the
+// A button and a tap on the bottom-screen input pill.
+static void compose_and_send(void)
+{
+    char text[1024];
+    if (!ask_input(text, sizeof(text)))
+        return;
+    ui_history_push(0, text);
+    ui_stream_begin();
+    if (muse_send_chat(text) != 0) {
+        ui_stream_reset();
+        ui_history_push(1, "Couldn't send that - try reconnecting with X.");
+    } else if (g_side_new) {
+        // First message creates the side chat; title it locally.
+        g_side_new = 0;
+        char t[96];
+        snprintf(t, sizeof(t), "%s", text);
+        for (char *p = t; *p; p++)
+            if (*p == '\n' || *p == '\r')
+                *p = ' ';
+        ui_chat_set_active(muse_active_chat_id(), t, 1, 0);
+    }
+}
+
 static void start_signin(void)
 {
     if (signin_server_start(SIGNIN_PORT) == 0) {
@@ -451,6 +475,8 @@ int main(int argc, char **argv)
             if (t_down || t_held || t_up)
                 ui_handle_touch(t_down, t_held, t_up, (int)tp.px, (int)tp.py);
         }
+        // A tap on the input pill ("A Message") opens the composer, just like A.
+        int tap_input = ui_take_input_tap();
 
         // A chat picked in the sheet: switch to it, or start a new side chat.
         {
@@ -588,26 +614,8 @@ int main(int argc, char **argv)
                 refresh_chat_list();
                 filelog("ui: chat picker open");
             }
-            if ((down & KEY_A) && !g_ptt_recording) {
-                char text[1024];
-                if (ask_input(text, sizeof(text))) {
-                    ui_history_push(0, text);
-                    ui_stream_begin();
-                    if (muse_send_chat(text) != 0) {
-                        ui_stream_reset();
-                        ui_history_push(1, "Couldn't send that - try reconnecting with X.");
-                    } else if (g_side_new) {
-                        // First message creates the side chat; title it locally.
-                        g_side_new = 0;
-                        char t[96];
-                        snprintf(t, sizeof(t), "%s", text);
-                        for (char *p = t; *p; p++)
-                            if (*p == '\n' || *p == '\r')
-                                *p = ' ';
-                        ui_chat_set_active(muse_active_chat_id(), t, 1, 0);
-                    }
-                }
-            }
+            if (((down & KEY_A) || (tap_input && !sheet)) && !g_ptt_recording)
+                compose_and_send();
             if (down & KEY_X) {
                 ptt_abort();
                 muse_disconnect();
@@ -625,7 +633,7 @@ int main(int argc, char **argv)
                 start_signin();
             }
         } else {
-            if (down & KEY_A) {
+            if ((down & KEY_A) || tap_input) {
                 start_signin();
             } else if (down & KEY_X) {
                 try_connect();
