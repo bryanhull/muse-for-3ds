@@ -28,6 +28,9 @@ typedef struct {
 void muse_link_set_callbacks(const muse_callbacks_t *cbs);
 
 // --- cookie storage (sdmc:/muse/cookie.txt) ---
+// hatch_sess values are long opaque tokens (observed ~920 chars, URL-encoded
+// ":" included), so allow plenty of headroom everywhere a cookie is buffered.
+#define MUSE_COOKIE_MAX 2048
 int muse_cookie_valid(const char *cookie);
 int muse_cookie_load(char *out, size_t cap);   // 1 found, 0 missing
 int muse_cookie_save(const char *cookie);      // 0 ok, <0 error

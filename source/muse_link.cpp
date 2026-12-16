@@ -58,7 +58,7 @@ struct Stream {
 
 struct Link {
     // --- credentials ---
-    char cookie[1024] = {0};
+    char cookie[MUSE_COOKIE_MAX] = {0};
     char vm_id[160] = {0};
     char endpoint[300] = {0};
     char token[1280] = {0};
@@ -165,7 +165,7 @@ extern "C" int muse_cookie_valid(const char *cookie)
     if (!cookie)
         return 0;
     size_t len = strlen(cookie);
-    if (len < 16 || len > 900)
+    if (len < 16 || len > MUSE_COOKIE_MAX - 1)
         return 0;
     for (const char *c = cookie; *c; c++) {
         unsigned char ch = (unsigned char)*c;
@@ -201,7 +201,7 @@ extern "C" int muse_cookie_load(char *out, size_t cap)
     FILE *f = fopen(COOKIE_PATH, "rb");
     if (!f)
         return 0;
-    char raw[1024];
+    char raw[MUSE_COOKIE_MAX];
     size_t n = fread(raw, 1, sizeof(raw) - 1, f);
     fclose(f);
     raw[n] = '\0';
@@ -211,7 +211,7 @@ extern "C" int muse_cookie_load(char *out, size_t cap)
 
 extern "C" int muse_cookie_save(const char *cookie)
 {
-    char clean[1024];
+    char clean[MUSE_COOKIE_MAX];
     sanitize_cookie(cookie, clean, sizeof(clean));
     if (!muse_cookie_valid(clean))
         return -1;
@@ -253,13 +253,13 @@ static void load_node_id(Link *l)
 
 extern "C" int muse_web_signin(const char *cookie_in, char *err, size_t err_cap)
 {
-    char cookie[1024];
+    char cookie[MUSE_COOKIE_MAX];
     sanitize_cookie(cookie_in, cookie, sizeof(cookie));
     if (!muse_cookie_valid(cookie)) {
         snprintf(err, err_cap, "cookie has a bad shape");
         return -2;
     }
-    char cookie_hdr[1100];
+    char cookie_hdr[MUSE_COOKIE_MAX + 64];
     snprintf(cookie_hdr, sizeof(cookie_hdr), "Cookie: hatch_sess=%s", cookie);
 
     // 1. GET /api/session
@@ -949,7 +949,7 @@ extern "C" int muse_connect(char *err, size_t err_cap)
 
     // Ensure we have the web-chain credentials.
     if (!l->token[0] || !l->notary[0] || !l->vm_id[0]) {
-        char cookie[1024];
+        char cookie[MUSE_COOKIE_MAX];
         if (!muse_cookie_load(cookie, sizeof(cookie))) {
             snprintf(err, err_cap, "not signed in");
             return -1;

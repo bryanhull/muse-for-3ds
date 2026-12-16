@@ -242,7 +242,7 @@ int signin_server_poll(void)
             char *body = req + header_done;
             size_t body_have = have > (size_t)header_done ? have - (size_t)header_done : 0;
             if (is_post && strstr(req, "/save")) {
-                char cookie[1024];
+                char cookie[MUSE_COOKIE_MAX];
                 form_decode_cookie(body, body_have, cookie, sizeof(cookie));
                 if (muse_cookie_valid(cookie) && muse_cookie_save(cookie) == 0) {
                     send_response(cfd, "200 OK", "text/html; charset=utf-8", PAGE_OK, sizeof(PAGE_OK) - 1);

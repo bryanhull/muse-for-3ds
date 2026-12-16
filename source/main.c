@@ -277,7 +277,7 @@ int main(int argc, char **argv)
 
     update_signin_url();
 
-    char cookie[1024];
+    char cookie[MUSE_COOKIE_MAX];
     g_ui.have_cookie = muse_cookie_load(cookie, sizeof(cookie));
     if (g_ui.have_cookie) {
         ui_draw(&g_ui, net_now_ms());
