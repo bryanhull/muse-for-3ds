@@ -111,24 +111,55 @@ int net_tcp_connect(const char *host, int port, int timeout_ms)
             close(fd);
             return -1;
         }
-        struct pollfd pfd;
-        pfd.fd = fd;
-        pfd.events = POLLOUT;
-        pfd.revents = 0;
-        int pr = poll(&pfd, 1, timeout_ms);
-        if (pr <= 0) {
-            close(fd);
-            return -1;
-        }
-        int soerr = 0;
-        socklen_t slen = sizeof(soerr);
-        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &slen) != 0 || soerr != 0) {
-            close(fd);
-            return -1;
+        // On the 3DS's lwIP SOC service, poll(POLLOUT) can report a
+        // connecting socket as writable before the handshake has finished,
+        // and getsockopt(SO_ERROR) then still reports -26 (negated
+        // EINPROGRESS) instead of 0 (RetroArch hits the same thing; see
+        // libretro issue #14381). So treat SO_ERROR as advisory and ask the
+        // socket itself with getpeername() until the connect really completes
+        // or the timeout runs out.
+        uint32_t start = net_now_ms();
+        for (;;) {
+            int32_t elapsed = (int32_t)(net_now_ms() - start);
+            int left = timeout_ms - elapsed;
+            if (left <= 0) {
+                close(fd);
+                return -1;
+            }
+            struct pollfd pfd;
+            pfd.fd = fd;
+            pfd.events = POLLOUT;
+            pfd.revents = 0;
+            int pr = poll(&pfd, 1, left > 100 ? 100 : left);
+            if (pr < 0) {
+                close(fd);
+                return -1;
+            }
+
+            struct sockaddr_in peer;
+            socklen_t plen = sizeof(peer);
+            if (getpeername(fd, (struct sockaddr *)&peer, &plen) == 0)
+                break;
+
+            int soerr = 0;
+            socklen_t slen = sizeof(soerr);
+            int gsr = getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &slen);
+            if (gsr == 0 && soerr != 0 && soerr != -26 && soerr != EINPROGRESS) {
+                close(fd);
+                return -1;
+            }
+            if (gsr == 0 && (pfd.revents & (POLLERR | POLLHUP)) && soerr == 0) {
+                close(fd);
+                return -1;
+            }
+            // Still in progress: give the Wi-Fi stack a tick before asking
+            // again (poll may keep returning POLLOUT immediately).
+            svcSleepThread(10000000LL); // 10 ms
         }
     }
 
-
+    if (flags >= 0)
+        fcntl(fd, F_SETFL, flags);
 
     int one = 1;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
