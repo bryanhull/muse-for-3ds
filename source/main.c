@@ -58,6 +58,7 @@ static int g_voice_turn = 0;    // a voice note is awaiting transcript/reply
 static char draft[1024], owner[160], resume_id[64], resume_title[96];
 static int resume_side, retry_count, sleeping, wake_pending;
 static int connecting;
+static int prev_touch_talk; // touch "L/R talk" chip was held last frame
 static unsigned next_retry;
 static aptHookCookie hook;
 static void lifecycle(APT_HookType type, void *unused)
@@ -757,11 +758,18 @@ int main(int argc, char **argv)
             int t_down = (down & KEY_TOUCH) != 0;
             int t_held = (held & KEY_TOUCH) != 0 && !t_down;
             int t_up = (released & KEY_TOUCH) != 0;
-            if (!g_ptt_recording && (t_down || t_held || t_up))
+            // Keep delivering touch events while recording from the touch
+            // "L/R talk" chip, otherwise its release would never be seen.
+            if ((t_down || t_held || t_up) &&
+                (!g_ptt_recording || ui_touch_talk_held()))
                 ui_handle_touch(t_down, t_held, t_up, (int)tp.px, (int)tp.py);
         }
         // A tap on the input pill ("A Message") opens the composer, just like A.
         int tap_input = ui_take_input_tap();
+        int tap_chats = ui_take_chats_tap();
+        int touch_talk = ui_touch_talk_held();
+        int touch_talk_new = touch_talk && !prev_touch_talk;
+        prev_touch_talk = touch_talk;
 
         // A chat picked in the sheet: switch to it, or start a new side chat.
         {
@@ -816,10 +824,11 @@ int main(int argc, char **argv)
             // While the chat picker sheet is open the link still pumps, but
             // chat actions (PTT, type, reconnect, sign out) wait for it to close.
             int sheet = ui_chat_picker_is_open();
-            // Push-to-talk: hold L or R to record the microphone, release to
-            // send the take as a Muse voice note.
-            int ptt_held = (hidKeysHeld() & (KEY_L | KEY_R)) != 0;
-            if (!sheet && !g_ptt_recording && !g_ptt_latched && (down & (KEY_L | KEY_R)) &&
+            // Push-to-talk: hold L or R (or the touch "L/R talk" chip) to
+            // record the microphone, release to send the take as a voice note.
+            int ptt_held = (hidKeysHeld() & (KEY_L | KEY_R)) != 0 || touch_talk;
+            int ptt_press = (down & (KEY_L | KEY_R)) != 0 || touch_talk_new;
+            if (!sheet && !g_ptt_recording && !g_ptt_latched && ptt_press &&
                 muse_can_send()) {
                 speech_stop();
                 if (voice_record_start() == 0) {
@@ -895,7 +904,7 @@ int main(int argc, char **argv)
                 g_avatar_fetch_ms = now;
                 muse_fetch_avatar();
             }
-            if (down & KEY_B && !g_ptt_recording && !g_ptt_latched) {
+            if ((down & KEY_B || tap_chats) && !sheet && !g_ptt_recording && !g_ptt_latched) {
                 ui_chat_picker_open();
                 refresh_chat_list();
                 filelog("ui: chat picker open");

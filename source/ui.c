@@ -212,6 +212,11 @@ static int s_touch_input;       // finger is down on the input pill
 static float s_touch_input_x0;  // where the pill touch started (tap check)
 static float s_touch_input_y0;
 static int s_input_tap;         // pending input-pill tap for ui_take_input_tap()
+static int s_touch_chats;       // finger is down on the "B chats" chip (tap)
+static int s_chats_tap;         // pending chats-chip tap for ui_take_chats_tap()
+static int s_touch_talk;        // finger is held on the "L/R talk" chip (push-to-talk)
+static int s_ui_connected;      // ui_state_t.connected mirrored for hit testing
+static int s_ui_recording;      // ui_state_t.recording mirrored for hit testing
 
 static float picker_list_y(void)
 {
@@ -434,6 +439,7 @@ void ui_forget(void)
     memset(s_chat_title,0,sizeof s_chat_title);
     memset(s_chat_id,0,sizeof s_chat_id);
     s_picker_has_choice=s_touch_on=s_touch_input=s_input_tap=0;
+    s_touch_chats=s_chats_tap=s_touch_talk=0;
     s_toast[0]=0;
 }
 
@@ -1979,6 +1985,36 @@ static void draw_recording_bubble(float top, unsigned now_ms)
 #define INPUT_BAR_GAP 2.0f
 #define INPUT_BAR_H 30.0f
 
+// Right-hand chips on the input pill ("B chats" / "L/R talk"): shared by the
+// painter and the touch hit test so what is drawn is exactly what is tappable.
+typedef struct { float x, w; } input_chip_t;
+typedef struct { input_chip_t chats, talk; int have_chats, have_talk; } input_chips_t;
+
+static void input_chip_layout(input_chips_t *c)
+{
+    float px = INPUT_PAD_X, pw = bot_w() - INPUT_PAD_X * 2.0f;
+    float text_end = px + 34.0f + text_w(F_BODY, "Message");
+    float right = px + pw - 8.0f;
+    float wc = text_w(F_SMALL, "B chats") + 14.0f;
+    float wt = text_w(F_SMALL, "L/R talk") + 14.0f;
+    c->have_chats = c->have_talk = 0;
+    c->talk.x = right - wt;
+    c->talk.w = wt;
+    c->chats.x = c->talk.x - 4.0f - wc;
+    c->chats.w = wc;
+    if (c->chats.x >= text_end + 4.0f) {
+        c->have_chats = 1;
+        c->have_talk = 1;
+    } else {
+        // Not enough room for both: fall back to the "B chats" chip alone.
+        c->talk.x = 0;
+        c->talk.w = 0;
+        c->chats.x = right - wc;
+        if (c->chats.x >= text_end + 4.0f)
+            c->have_chats = 1;
+    }
+}
+
 static void draw_input_bar(const ui_state_t *st, unsigned now_ms)
 {
     float px = INPUT_PAD_X, py = chat_view_h() + INPUT_BAR_GAP;
@@ -2021,12 +2057,23 @@ static void draw_input_bar(const ui_state_t *st, unsigned now_ms)
     text_draw(F_BODY, px + 34, py + (ph - font_lh(F_BODY)) / 2, hint_col, 1.0f, hint);
 
     if (st->connected) {
-        float text_end = px + 34 + text_w(F_BODY, hint);
-        float avail = (px + pw - 12) - text_end - 8;
-        const char *long_hint = "B chats  \xE2\x80\xA2  L/R talk";
-        const char *rh = text_w(F_SMALL, long_hint) <= avail ? long_hint : "B chats";
-        float tw = text_w(F_SMALL, rh);
-        text_draw(F_SMALL, px + pw - tw - 12, py + (ph - font_lh(F_SMALL)) / 2, COL_DIM2, 1.0f, rh);
+        input_chips_t ch;
+        input_chip_layout(&ch);
+        float cy = py + (ph - 22.0f) / 2.0f;
+        if (ch.have_chats) {
+            int act = s_touch_chats;
+            rrect(ch.chats.x, cy, ch.chats.w, 22.0f, 11.0f, act ? COL_ACCENT : COL_SURFACE2);
+            text_centered(F_SMALL, ch.chats.x + ch.chats.w / 2.0f,
+                          cy + (22.0f - font_lh(F_SMALL)) / 2.0f,
+                          act ? COL_WHITE : COL_DIM, 1.0f, "B chats");
+        }
+        if (ch.have_talk) {
+            int act = s_touch_talk;
+            rrect(ch.talk.x, cy, ch.talk.w, 22.0f, 11.0f, act ? COL_ACCENT : COL_SURFACE2);
+            text_centered(F_SMALL, ch.talk.x + ch.talk.w / 2.0f,
+                          cy + (22.0f - font_lh(F_SMALL)) / 2.0f,
+                          act ? COL_WHITE : COL_DIM, 1.0f, "L/R talk");
+        }
     }
 }
 
@@ -2371,6 +2418,8 @@ void ui_draw(const ui_state_t *st, unsigned now_ms)
     }
     s_rec_level = st->record_level;
     s_rec_ms = st->record_ms;
+    s_ui_connected = st->connected ? 1 : 0;
+    s_ui_recording = st->recording ? 1 : 0;
 
     C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
     draw_top(st, now_ms);
@@ -2555,6 +2604,23 @@ void ui_handle_touch(int down, int held, int up, int px, int py)
         s_touch_on = 0;
         s_touch_chip = 0;
         s_touch_input = 0;
+        s_touch_chats = 0;
+        s_touch_talk = 0;
+        // Right-hand chips on the input bar: tap "B chats" or hold "L/R talk".
+        if (s_ui_connected && !s_ui_recording) {
+            input_chips_t ch;
+            input_chip_layout(&ch);
+            if (v >= iy && v <= iy + ih) {
+                if (ch.have_chats && u >= ch.chats.x - 2.0f && u <= ch.chats.x + ch.chats.w + 2.0f) {
+                    s_touch_chats = 1;
+                    return;
+                }
+                if (ch.have_talk && u >= ch.talk.x - 2.0f && u <= ch.talk.x + ch.talk.w + 2.0f) {
+                    s_touch_talk = 1;
+                    return;
+                }
+            }
+        }
         float chip_x = bot_w() - NEWEST_CHIP_W - 10.0f;
         if (u >= ix - 6.0f && u <= ix + iw + 6.0f && v >= iy - 6.0f && v <= iy + ih + 6.0f) {
             // Tap on the input pill: opens the composer on release, like A.
@@ -2577,6 +2643,28 @@ void ui_handle_touch(int down, int held, int up, int px, int py)
             s_touch_y0 = v;
             s_touch_scroll0 = s_scroll_up;
         }
+        return;
+    }
+
+    if (s_touch_chats) {
+        if (held) {
+            input_chips_t ch;
+            input_chip_layout(&ch);
+            if (u < ch.chats.x - 14.0f || u > ch.chats.x + ch.chats.w + 14.0f ||
+                v < iy - 14.0f || v > iy + ih + 14.0f)
+                s_touch_chats = 0; // slid off the chip: cancel the tap
+        } else if (up) {
+            s_chats_tap = 1;
+            s_touch_chats = 0;
+        }
+        return;
+    }
+
+    if (s_touch_talk) {
+        // Hold-to-talk: stays held until the finger lifts, like L/R. The
+        // caller polls ui_touch_talk_held() and sends on release.
+        if (up)
+            s_touch_talk = 0;
         return;
     }
 
@@ -2631,6 +2719,18 @@ int ui_take_input_tap(void)
     int t = s_input_tap;
     s_input_tap = 0;
     return t;
+}
+
+int ui_take_chats_tap(void)
+{
+    int t = s_chats_tap;
+    s_chats_tap = 0;
+    return t;
+}
+
+int ui_touch_talk_held(void)
+{
+    return s_touch_talk;
 }
 
 // --- picker keys ------------------------------------------------------------

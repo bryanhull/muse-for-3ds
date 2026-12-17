@@ -65,6 +65,14 @@ void ui_handle_touch(int down, int held, int up, int px, int py);
 // by the call.
 int ui_take_input_tap(void);
 
+// Returns 1 once after the player taps the "B chats" chip on the input bar, so
+// the caller can open the chat picker just like pressing B. Cleared by the call.
+int ui_take_chats_tap(void);
+
+// 1 while a finger is held on the "L/R talk" chip of the input bar, so the
+// caller can run push-to-talk like holding L or R (send on release).
+int ui_touch_talk_held(void);
+
 // Screen rotation for holding the console sideways (L/R under the thumbs):
 // 0 = upright, 1 = rotated 90 deg clockwise (console turned clockwise, top
 // screen on the right), 2 = rotated 90 deg counter-clockwise. Both screens

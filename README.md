@@ -172,8 +172,11 @@ Bottom screen (canvas `#FAFAFA`)
 - Empty states (waiting for sign-in, "Say hi to Muse", offline) with a small
   Jolly or your Muse avatar.
 - Floating white input pill with the neutral `A` badge and placeholder "Message"
-  (or the contextual hint), plus `Hold L/R to talk` when online. While recording
-  it becomes a live pill: pulsing red dot, "Listening…", "Release to send".
+  (or the contextual hint). When online it also carries two rounded chips:
+  **"B chats"** (tap to open the chat picker, same as `B`) and **"L/R talk"**
+  (hold to record a voice note, release to send, same as holding `L`/`R`);
+  both highlight blue while pressed. While recording the pill becomes a live
+  strip: pulsing red dot, "Listening…", "Release to send".
 - White "Newest ▼" chip when scrolled up in a long conversation.
 - In a side chat: a floating white pill at the top-left with a blue dot and the
   side chat's title, and the top header card shows that title over a blue
@@ -297,7 +300,7 @@ client can browse them and chat in any of them:
 - `SELECT` — rotate both screens 90 degrees (upright / clockwise / counter-clockwise); turns auto-rotate off if it was on
 - `ZL` — toggle auto-rotate (screens follow how the console is held, via the motion sensor)
 - `D-pad` / `C-pad` / `C-stick` up-down — scroll the chat (hold to repeat); `RIGHT` — jump to newest
-- Touch screen — tap the input pill ("A Message") to open the keyboard and type; drag the conversation to scroll back; tap the "Newest ▼" chip to jump to the latest message; in the picker, tap a chat to open it or drag to scroll
+- Touch screen — tap the input pill ("A Message") to open the keyboard and type; tap the "B chats" chip to open the chat picker; hold the "L/R talk" chip to record a voice note and release to send it; drag the conversation to scroll back; tap the "Newest ▼" chip to jump to the latest message; in the picker, tap a chat to open it or drag to scroll
 - `START` — exit
 
 ## Colours
