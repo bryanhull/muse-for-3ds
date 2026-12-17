@@ -38,6 +38,14 @@ typedef int APT_HookType, aptHookCookie;
 enum {APTHOOK_ONSUSPEND,APTHOOK_ONSLEEP,APTHOOK_ONRESTORE,APTHOOK_ONWAKEUP};
 #define aptHook(...)
 #define aptUnhook(...)
+// PTMU battery service used by main.c's battery_poll().
+typedef int Result;
+#define R_FAILED(r) ((r) < 0)
+#define R_SUCCEEDED(r) ((r) >= 0)
+static int ptmuInit(void){return 0;}
+static void ptmuExit(void){}
+static int PTMU_GetBatteryLevel(u8 *l){*l=4;return 0;}
+static int PTMU_GetBatteryChargeState(u8 *c){*c=0;return 0;}
 #define swkbdSetInitialText(...)
 #define main muse_main
 #include "source/main.c"
@@ -141,6 +149,41 @@ int main(int argc,char**argv) {
        on_chat_changed("","Main chat",0);
        if (draft[0] || resume_side || s_hist_n) return 1;
        puts("PASS deleted side chat cannot transfer its draft to main");
+       return 0;
+   }
+   if (!strcmp(mode,"touch")) {
+       if (!ui_init()) return 1;
+       ui_state_t st;
+       memset(&st,0,sizeof st);
+       st.status=MUSE_STATUS_READY;
+       st.connected=1;
+       ui_draw(&st,0);
+       input_chips_t ch;
+       input_chip_layout(&ch);
+       if (!ch.have_chats || !ch.have_talk) return 1;
+       float cy=chat_view_h()+INPUT_BAR_GAP+INPUT_BAR_H/2;
+       // The left side of the pill still opens the composer.
+       ui_handle_touch(1,0,0,60,cy);
+       ui_handle_touch(0,0,1,0,0);
+       if (!ui_take_input_tap() || ui_take_chats_tap() || ui_touch_talk_held()) return 1;
+       // Tapping "B chats" queues one picker-open request.
+       ui_handle_touch(1,0,0,ch.chats.x+ch.chats.w/2,cy);
+       if (!s_touch_chats) return 1;
+       ui_handle_touch(0,0,1,0,0);
+       if (!ui_take_chats_tap() || ui_take_chats_tap()) return 1;
+       // Sliding off the chip cancels the tap.
+       ui_handle_touch(1,0,0,ch.chats.x+ch.chats.w/2,cy);
+       ui_handle_touch(0,1,0,ch.chats.x-60,cy);
+       ui_handle_touch(0,0,1,0,0);
+       if (ui_take_chats_tap()) return 1;
+       // Holding "L/R talk" stays held until the finger lifts.
+       ui_handle_touch(1,0,0,ch.talk.x+ch.talk.w/2,cy);
+       if (!ui_touch_talk_held()) return 1;
+       ui_handle_touch(0,1,0,ch.talk.x+ch.talk.w/2,cy);
+       if (!ui_touch_talk_held()) return 1;
+       ui_handle_touch(0,0,1,0,0);
+       if (ui_touch_talk_held()) return 1;
+       puts("PASS input bar chips: A tap, B chats tap/cancel, L/R talk hold");
        return 0;
    }
    fail=!strcmp(mode,"failure");
