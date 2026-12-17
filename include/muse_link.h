@@ -84,8 +84,17 @@ int muse_web_signin(const char *cookie, char *err, size_t err_cap);
 // Advance one phase per frame until 0 (subscribing) or a negative error.
 // Individual HTTPS, TCP, TLS and upgrade operations are synchronous.
 #define MUSE_CONNECT_PENDING 1
+// Gateway answered 502/503/504: the Muse VM is suspended. Wake it with
+// muse_wake_vm() and retry muse_connect().
+#define MUSE_CONNECT_ASLEEP (-3)
 int muse_connect(char *err, size_t err_cap);
 void muse_disconnect(void);
+// Ask Muse to start the suspended VM reached by the last asleep connect:
+//   device pairing -> POST https://api.muse.ai/vm/wake (Bearer access token)
+//   web cookie     -> POST https://muse.ai/api/hatch/vm/wake (hatch_sess)
+// retry_count counts wake requests in the current reconnect cycle (0 first).
+// Returns 0 accepted (HTTP 200), -1 refused (4xx), -2 transport/other error.
+int muse_wake_vm(int retry_count, char *err, size_t err_cap);
 #define MUSE_AUTH_REJECTED (-10)
 int muse_forget(void);
 int muse_can_send(void);

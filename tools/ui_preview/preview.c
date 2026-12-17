@@ -440,6 +440,8 @@ static void begin_state(ui_state_t *st, int status, const char *detail, int conn
     st->connected = connected;
     st->signin_active = signin;
     st->have_cookie = have_cookie;
+    st->battery_level = 4; // 80%, discharging (the preview cannot call PTMU)
+    st->battery_charging = 0;
     ui_history_clear();
     ui_stream_reset();
 }
@@ -508,6 +510,17 @@ int main(int argc, char **argv)
     render("home", &st, 1000);
     render_rot("home_cw", &st, 1000, 1);
     render_rot("home_ccw", &st, 1000, 2);
+
+    // 2a. battery indicator variants: low (20%, red) and charging (40%, bolt)
+    begin_state(&st, MUSE_STATUS_READY, "online", 1, 0, 1);
+    st.battery_level = 1;
+    render("battery_low", &st, 1000);
+    render_rot("battery_low_cw", &st, 1000, 1);
+    begin_state(&st, MUSE_STATUS_READY, "online", 1, 0, 1);
+    st.battery_level = 2;
+    st.battery_charging = 1;
+    render("battery_charging", &st, 1000);
+    render_rot("battery_charging_cw", &st, 1000, 1);
 
     // 2b. the same screens with the user's current Muse avatar, when a raw
     // 256x256 RGBA dump is available next to the preview (avatar_rgba.bin).
@@ -583,6 +596,11 @@ int main(int argc, char **argv)
     snprintf(st.last_log, sizeof(st.last_log), "connect failed");
     render("offline", &st, 1000);
     render_rot("offline_cw", &st, 1000, 1);
+
+    // 5b. sleeping Muse VM: connecting with the wake progress detail on screen
+    begin_state(&st, MUSE_STATUS_CONNECTING, "Waking Muse VM... 12 s", 0, 0, 1);
+    render("waking", &st, 1000);
+    render_rot("waking_cw", &st, 1000, 1);
 
     // 6. auto-rotate on: hint reflects it, and the ZL toggle toast is showing
     begin_state(&st, MUSE_STATUS_READY, "online", 1, 0, 1);

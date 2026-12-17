@@ -120,6 +120,23 @@ It can recover one interrupted text submission in memory. Check the chat
 before resending with A. Messages are never automatically resent. Changing
 chats or forgetting the account clears the draft.
 
+### Battery and sleeping VMs
+
+The top-right of the top screen shows the battery percentage and a small
+battery glyph (green above 40%, amber at 40%, red at 20% or less, with a blue
+bolt and fill while charging), refreshed every 5 seconds from PTMU. It stays
+in the corner in upright and sideways layouts and is hidden if the battery
+reading is unavailable.
+
+Muse suspends idle VMs; the gateway then answers the WebSocket upgrade with
+HTTP 502/503/504. Instead of showing an error, the client asks Muse to wake
+the VM (`POST https://api.muse.ai/vm/wake` with the paired device token, or
+`POST https://muse.ai/api/hatch/vm/wake` with a web cookie), shows
+"Waking Muse VM... N s" on both screens, and retries the connection every
+3 seconds for up to 150 seconds. Press `X` to retry immediately. If the wake
+is refused or times out, the error card says so and the console can be woken
+from the Muse app.
+
 ### Hardware checklist
 
 - [ ] Verify startup with no credentials, both file modes and a refused session.
@@ -129,6 +146,8 @@ chats or forgetting the account clears the draft.
 - [ ] Check B cancels recording, release sends once and the 15-second limit works.
 - [ ] Check long answers, touch targets and rotation in both directions.
 - [ ] Test speech startup, stop, microphone handoff and sustained playback.
+- [ ] Check the battery readout updates and shows the charging bolt in upright and rotated layouts.
+- [ ] Let the Muse VM sleep, connect and confirm the wake progress and automatic reconnect.
 - [ ] Confirm Y removes private files and the next account sees no previous data.
 
 ## Screens
@@ -138,7 +157,8 @@ Top screen (light app canvas `#FFFFFF` -> `#F7F7F8`)
   Jolly's face badge (or a round crop of your Muse avatar's head) overlapping
   its top edge and "Muse" + a status subtitle such as
   "is responding…" (center), white status pill (Online / Thinking / Listening /
-  Connecting / Offline / Sign in) with a coloured dot (right).
+  Connecting / Offline / Sign in) with a coloured dot (right). The free strip
+  above the pill shows the battery percentage and glyph at the top-right.
 - The sign-in menu offers device pairing, encrypted LAN transfer and SD setup.
 - Home: full-body Jolly (or your Muse avatar) standing on a soft shadow,
   bobbing gently and waving (bouncy with a faint blue halo while Muse is
@@ -272,7 +292,7 @@ client can browse them and chat in any of them:
   selected chat, `B` closes, up/down navigates (hold repeats), touch taps a row
   or drags to scroll
 - `L` / `R` — hold to record a voice note, release to send it
-- `X` — reconnect
+- `X` — reconnect (also retries waking a sleeping Muse VM immediately)
 - `Y` — forget local account data and sign in again
 - `SELECT` — rotate both screens 90 degrees (upright / clockwise / counter-clockwise); turns auto-rotate off if it was on
 - `ZL` — toggle auto-rotate (screens follow how the console is held, via the motion sensor)
@@ -370,8 +390,9 @@ bash tools/ui_preview/build.sh chat       # one scenario
 Frames are written to `tools/ui_preview/out/*.png` (top screen above bottom
 screen). `python tools/make-screenshots.py` then composes the README images in
 `docs/screenshots/` (console mockups, shadows, hero banner) from those frames.
-Scenarios: `signin`, `home`, `thinking`, `chat`, `recording`, `voice`,
-`reader`, `choices`, `offline`, `autorotate`, `side_chat`, `picker`, `new_side`, plus rotated
+Scenarios: `signin`, `home`, `battery_low`, `battery_charging`, `thinking`,
+`chat`, `recording`, `voice`, `reader`, `choices`, `offline`, `waking`,
+`autorotate`, `side_chat`, `picker`, `new_side`, plus rotated
 variants `*_cw` and `*_ccw`. Each rotated scenario also gets a
 `*_held.png` showing the screens as the player sees them while holding the
 console sideways (both panels upright, side by side). The preview stub mirrors

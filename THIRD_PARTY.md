@@ -22,8 +22,10 @@ Project-local overrides:
 
 Wire-protocol behaviour follows the public references:
 
-- `facebookincubator/muse-gadget-sdk` (Linux Python client: `musegadget/noise/*`)
-- `dan1t0/muse-esp32-unchained` (web-session auth chain + chat session)
+- `facebookincubator/muse-gadget-sdk` (Linux Python client: `musegadget/noise/*`,
+  and `musegadget/muse_api.py` for `POST https://api.muse.ai/vm/wake`)
+- `dan1t0/muse-esp32-unchained` (web-session auth chain + chat session, and the
+  web client's `POST /api/hatch/vm/wake` wake request)
 - `muse-gadget-psp` (handheld no-BLE precedent)
 
 ## Speech

@@ -142,6 +142,14 @@ struct Link {
 static Link *g_link = nullptr;
 static muse_callbacks_t g_cb = {};
 
+// Saved when the gateway reports the VM asleep (502/503/504): muse_connect()
+// disconnects and clears the Link on errors, but muse_wake_vm() still needs
+// the VM id and whichever credential reached the gateway.
+static char g_wake_vm[160] = {0};
+static char g_wake_cookie[MUSE_COOKIE_MAX] = {0};
+static char g_wake_access[2048] = {0};
+static int g_wake_device = 0;
+
 // ---------------------------------------------------------------------------
 // small helpers
 // ---------------------------------------------------------------------------
@@ -459,6 +467,118 @@ extern "C" int muse_web_signin(const char *cookie, char *err, size_t err_cap)
 {
     int rc = web_session(cookie, err, err_cap);
     return rc ? rc : web_token(err, err_cap);
+}
+
+// Ask Muse to start the suspended VM. Device pairings use the Gadget SDK's
+// POST https://api.muse.ai/vm/wake (Bearer access token, X-API-Version);
+// web-cookie logins use the web client's POST /api/hatch/vm/wake (cookie
+// plus the browser Sec-Fetch-* fetch headers). Both answer 200 when the VM
+// is already up.
+extern "C" int muse_wake_vm(int retry_count, char *err, size_t err_cap)
+{
+    if (err && err_cap)
+        err[0] = '\0';
+    if (!g_wake_vm[0]) {
+        snprintf(err, err_cap, "no session to wake");
+        return -1;
+    }
+    if (g_wake_device && g_wake_access[0]) {
+        char auth[2100];
+        snprintf(auth, sizeof(auth), "Authorization: Bearer %s", g_wake_access);
+        char body[224];
+        snprintf(body, sizeof(body), "{\"vm_id\":\"%s\"}", g_wake_vm);
+        const char *hdrs[] = {
+            auth,
+            "X-API-Version: 1.0.0",
+            "Accept: */*",
+            "Content-Type: application/json",
+            NULL,
+        };
+        http_response_t resp;
+        int rc = https_request("api.muse.ai", "POST", "/vm/wake", hdrs, body,
+                               strlen(body), &resp);
+        if (rc != 0) {
+            snprintf(err, err_cap, "wake unreachable (%d)", rc);
+            return -2;
+        }
+        int st = resp.status;
+        char snip[80] = "";
+        if (resp.body && resp.body_len) {
+            size_t n = resp.body_len < sizeof(snip) - 1 ? resp.body_len : sizeof(snip) - 1;
+            memcpy(snip, resp.body, n);
+            snip[n] = '\0';
+            for (char *p = snip; *p; p++)
+                if (*p == '\n' || *p == '\r' || *p == '\t')
+                    *p = ' ';
+        }
+        http_response_free(&resp);
+        if (st == 200) {
+            cb_log("vm wake accepted (device, retry %d): %.70s", retry_count, snip);
+            return 0;
+        }
+        if (st == 401 || st == 403) {
+            snprintf(err, err_cap, "wake refused (HTTP %d)", st);
+            return -1;
+        }
+        snprintf(err, err_cap, "wake HTTP %d %.50s", st, snip);
+        return -2;
+    }
+    if (!g_wake_cookie[0]) {
+        snprintf(err, err_cap, "no session to wake");
+        return -1;
+    }
+
+    char cookie_hdr[MUSE_COOKIE_MAX + 64];
+    snprintf(cookie_hdr, sizeof(cookie_hdr), "Cookie: hatch_sess=%s", g_wake_cookie);
+    cJSON *body = cJSON_CreateObject();
+    cJSON_AddStringToObject(body, "vm_id", g_wake_vm);
+    cJSON_AddNumberToObject(body, "retry_count", retry_count);
+    char *json = cJSON_PrintUnformatted(body);
+    cJSON_Delete(body);
+    if (!json) {
+        snprintf(err, err_cap, "out of memory");
+        return -2;
+    }
+    const char *hdrs[] = {
+        cookie_hdr,
+        "Accept: */*",
+        "Origin: https://muse.ai",
+        "Referer: https://muse.ai/",
+        "Sec-Fetch-Site: same-origin",
+        "Sec-Fetch-Mode: cors",
+        "Sec-Fetch-Dest: empty",
+        "Content-Type: application/json",
+        NULL,
+    };
+    http_response_t resp;
+    int rc = https_request("muse.ai", "POST", "/api/hatch/vm/wake", hdrs, json,
+                           strlen(json), &resp);
+    cJSON_free(json);
+    if (rc != 0) {
+        snprintf(err, err_cap, "wake unreachable (%d)", rc);
+        return -2;
+    }
+    int st = resp.status;
+    char snip[80] = "";
+    if (resp.body && resp.body_len) {
+        size_t n = resp.body_len < sizeof(snip) - 1 ? resp.body_len : sizeof(snip) - 1;
+        memcpy(snip, resp.body, n);
+        snip[n] = '\0';
+        for (char *p = snip; *p; p++)
+            if (*p == '\n' || *p == '\r' || *p == '\t')
+                *p = ' ';
+    }
+    http_response_free(&resp);
+    if (st == 200) {
+        cb_log("vm wake accepted (web, retry %d): %.70s", retry_count, snip);
+        return 0;
+    }
+    if (st == 401 || st == 403) {
+        snprintf(err, err_cap, "wake refused (HTTP %d)", st);
+        return -1;
+    }
+    snprintf(err, err_cap, "wake HTTP %d %.50s", st, snip);
+    return -2;
 }
 
 // ---------------------------------------------------------------------------
@@ -1734,6 +1854,21 @@ static int advance_connect(Link *l, char *err, size_t err_cap)
                              bearer.empty() ? nullptr : bearer.c_str(), 15000);
         free(path);
         if (wrc != 0) {
+            // 502/503/504: the gateway could not reach the VM (suspended).
+            // Save what muse_wake_vm() needs; muse_connect() disconnects next.
+            if (wrc == 502 || wrc == 503 || wrc == 504) {
+                snprintf(g_wake_vm, sizeof(g_wake_vm), "%s", l->vm_id);
+                g_wake_device = l->device.active() ? 1 : 0;
+                if (g_wake_device) {
+                    snprintf(g_wake_access, sizeof(g_wake_access), "%s", l->device.access);
+                    g_wake_cookie[0] = '\0';
+                } else {
+                    snprintf(g_wake_cookie, sizeof(g_wake_cookie), "%s", l->cookie);
+                    g_wake_access[0] = '\0';
+                }
+                snprintf(err, err_cap, "gateway refused the upgrade (HTTP %d: VM asleep)", wrc);
+                return MUSE_CONNECT_ASLEEP;
+            }
             if (wrc > 0)
                 snprintf(err, err_cap, "gateway refused the upgrade (HTTP %d)", wrc);
             else

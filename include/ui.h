@@ -19,6 +19,8 @@ typedef struct {
     float record_level;     // 0..1 recent mic level (for the meter)
     unsigned record_ms;     // how long the current recording has run
     int autorotate;         // 1 when the motion sensor drives the rotation
+    int battery_level;      // PTMU charge bars 0..5, -1 when unknown (hidden)
+    int battery_charging;   // 1 while the charger is plugged in
 } ui_state_t;
 
 int ui_setup_tap(const setup_view *view,int px,int py);

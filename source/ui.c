@@ -1491,6 +1491,65 @@ static const char *side_subtitle(const ui_state_t *st)
     return status_subtitle(st);
 }
 
+// Battery indicator in the free strip at the top-right of the top screen:
+// a small rounded battery glyph filled to the PTMU level (0..5), the
+// percentage readout to its left and a bolt while charging. Hidden when the
+// level is unknown (PTMU unavailable or not polled yet).
+static void draw_battery(const ui_state_t *st)
+{
+    if (st->battery_level < 0)
+        return;
+    int lvl = st->battery_level;
+    if (lvl > 5)
+        lvl = 5;
+    int charging = st->battery_charging ? 1 : 0;
+    char txt[8];
+    snprintf(txt, sizeof(txt), "%d%%", lvl * 20);
+
+    float right = top_w() - (ui_portrait() ? 10.0f : 14.0f);
+    float body_w = 20.0f, body_h = 10.0f, nub_w = 2.0f;
+    float ix = right - body_w - nub_w - 0.5f;
+    float iy = ui_portrait() ? 1.0f : 2.0f;
+
+    u32 fill;
+    if (charging)
+        fill = COL_ACCENT;
+    else if (lvl <= 1)
+        fill = COL_ERROR;
+    else if (lvl == 2)
+        fill = COL_AMBER;
+    else
+        fill = COL_GREEN;
+
+    // terminal nub, outline and inner well
+    rrect(ix + body_w + 0.5f, iy + body_h / 2 - 2.2f, nub_w, 4.4f, 1.0f, COL_DIM2);
+    rrect(ix, iy, body_w, body_h, 3.0f, COL_DIM2);
+    rrect(ix + 1.0f, iy + 1.0f, body_w - 2.0f, body_h - 2.0f, 2.0f, COL_SURFACE);
+
+    // charge bars: one fifth of the interior per PTMU level
+    float in_x = ix + 2.0f, in_y = iy + 2.0f;
+    float in_w = body_w - 4.0f, in_h = body_h - 4.0f;
+    if (lvl > 0) {
+        rrect(in_x, in_y, in_w * (float)lvl / 5.0f, in_h, 1.0f, fill);
+    } else if (charging) {
+        rrect(in_x, in_y, 2.0f, in_h, 0.9f, fill);
+    }
+
+    // percent readout left of the glyph (a small bolt sits between them while
+    // charging)
+    float tw = text_w(F_SMALL, txt);
+    float tx = ix - 4.0f - (charging ? 7.5f : 0.0f) - tw;
+    u32 tcol = (!charging && lvl <= 1) ? COL_ERROR : COL_DIM;
+    text_draw(F_SMALL, tx, 0.0f, tcol, 1.0f, txt);
+
+    if (charging) {
+        float bx = ix - 7.6f, cy = iy + body_h / 2.0f;
+        capsule(bx + 1.6f, cy - 3.4f, bx - 1.4f, cy + 0.1f, 0.95f, COL_ACCENT);
+        capsule(bx - 1.4f, cy, bx + 1.4f, cy, 0.95f, COL_ACCENT);
+        capsule(bx + 1.4f, cy - 0.1f, bx - 1.6f, cy + 3.4f, 0.95f, COL_ACCENT);
+    }
+}
+
 static void draw_top_header(const ui_state_t *st, unsigned now_ms)
 {
     int side = s_chat_is_side;
@@ -1716,6 +1775,7 @@ static void draw_top_home(const ui_state_t *st, unsigned now_ms)
         text_centered(F_SMALL, cx, pt ? 310.0f : 196.0f, COL_DIM, 1.0f, "for Nintendo 3DS");
 
         const char *hint = NULL;
+        char hint_buf[96];
         if (st->recording)
             hint = "Release to send  \xE2\x80\xA2  up to 15 s";
         else if (st->connected && !thinking)
@@ -1723,9 +1783,11 @@ static void draw_top_home(const ui_state_t *st, unsigned now_ms)
                                         : "Hold L/R to talk  \xE2\x80\xA2  SELECT rotates")
                       : (st->autorotate ? "Press A to type  \xE2\x80\xA2  Hold L/R to talk  \xE2\x80\xA2  Auto-rotate"
                                         : "Press A to type  \xE2\x80\xA2  Hold L/R to talk  \xE2\x80\xA2  SELECT rotates");
-        else if (!st->connected && st->status == MUSE_STATUS_CONNECTING)
-            hint = "Hang tight, this takes a few seconds";
-        else if (!st->connected && st->have_cookie)
+        else if (!st->connected && st->status == MUSE_STATUS_CONNECTING) {
+            fit_text(F_SMALL, st->detail[0] ? st->detail : "Hang tight, this takes a few seconds",
+                     top_w() - 40.0f, hint_buf, sizeof(hint_buf));
+            hint = hint_buf;
+        } else if (!st->connected && st->have_cookie)
             hint = "Press X to reconnect";
         else if (!st->connected)
             hint = "Press A to sign in";
@@ -1765,6 +1827,7 @@ static void draw_top(const ui_state_t *st, unsigned now_ms)
     if (st->signin_active && st->setup.screen==SETUP_WAIT) { setup_qr(&st->setup); return; }
     setup_qr(NULL); // Discard cached modules and key as soon as setup closes.
     draw_top_header(st, now_ms);
+    draw_battery(st);
     if (st->signin_active)
         draw_top_signin(st, now_ms);
     else
@@ -2014,6 +2077,7 @@ static void draw_empty_state(const ui_state_t *st, unsigned now_ms)
 
     const char *title;
     const char *sub;
+    char sub_buf[96];
     u32 sub_col = COL_DIM2;
     if (st->signin_active) {
         title = "Waiting for sign-in";
@@ -2029,7 +2093,9 @@ static void draw_empty_state(const ui_state_t *st, unsigned now_ms)
         sub = "Press A to type, hold L/R to talk";
     } else if (st->status == MUSE_STATUS_CONNECTING) {
         title = "Connecting";
-        sub = "Hang tight, this takes a few seconds";
+        fit_text(F_SMALL, st->detail[0] ? st->detail : "Hang tight, this takes a few seconds",
+                 bot_w() - 30.0f, sub_buf, sizeof(sub_buf));
+        sub = sub_buf;
     } else if (st->error[0]) {
         title = "Offline";
         sub = "Check the message on the top screen";
