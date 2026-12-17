@@ -21,6 +21,12 @@ Project-local overrides:
 
 Wire-protocol behaviour follows the public references:
 
-- `facebookincubator/muse-gadget-sdk` (Linux Python client: `musegadget/noise/*`)
+- `facebookincubator/muse-gadget-sdk` (Linux Python client: `musegadget/noise/*`;
+  `muse_api.py` documents the VM wake call, `POST /vm/wake` on the device API)
 - `dan1t0/muse-esp32-unchained` (web-session auth chain + chat session)
 - `muse-gadget-psp` (handheld no-BLE precedent)
+
+The app's web-session VM wake (`POST https://muse.ai/api/hatch/vm/wake` with
+the `hatch_sess` cookie and the browser `Sec-Fetch-Site/Mode/Dest` headers,
+body `{"vm_id","retry_count"}`) mirrors the muse.ai web client, which sends the
+same request before dialling the gateway whenever the VM is suspended.

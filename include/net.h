@@ -15,6 +15,9 @@ int net_resolve(const char *host, char *ip_out, size_t cap);
 // Returns the socket fd (>= 0) or -1 on failure.
 int net_tcp_connect(const char *host, int port, int timeout_ms);
 
+// Human-readable detail for the most recent net_tcp_connect() failure.
+const char *net_last_connect_error(void);
+
 // Close a socket.
 void net_close(int fd);
 

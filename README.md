@@ -28,7 +28,9 @@ bash build.sh          # devkitPro devkitARM in PATH (MSYS2)
 make cia               # optional: build muse.cia (needs tools/bin from make tools)
 ```
 
-Outputs: `muse.3dsx`, `muse.elf`, `muse.smdh` (+ `muse.cia`).
+Outputs: `muse.3dsx`, `muse.elf`, `muse.smdh` (+ `muse.cia`). The build
+embeds `git describe --tags --always --dirty` (short commit, `-dirty` for local
+edits, `dev` without git) and shows it at the top-left of the top screen.
 
 ## Run (Azahar)
 
@@ -52,7 +54,9 @@ used for sign-in.
 ### Option A — 3DSX via 3dslink (fastest iteration)
 
 1. On the 3DS, open the Homebrew Launcher (Rosalina: `L+Down+SELECT` ->
-   Homebrew Launcher). Its netloader listens on UDP 17490 while the menu is open.
+   Homebrew Launcher), then press `Y` to start the "3dslink NetLoader" entry
+   (the bottom screen changes to "Waiting for 3dslink to connect…"). It
+   listens on TCP/UDP port 17491 until a push arrives.
 2. From the PC (rebuild first with `bash build.sh` if sources changed):
 
    ```
@@ -76,7 +80,11 @@ used for sign-in.
 
 First launch shows the QR code and `http://<3ds-ip>:8080/`. Open it on a
 phone/PC on the same network and paste the `hatch_sess` cookie as in the Azahar
-section. On real hardware `sdmc:/` is the SD card root:
+section. When the last connection attempt failed, the page shows the error in
+a red "Last connection error" card; `GET http://<3ds-ip>:8080/diag` returns the
+same information as plain text (build id, last error and the tail of
+`sd:/muse/app.log`) for remote troubleshooting. On real hardware `sdmc:/` is the
+SD card root:
 
 - `sd:/muse/cookie.txt` — saved `hatch_sess` cookie (delete to force sign-in again)
 - `sd:/muse/node_id.txt` — persistent gadget node id
@@ -93,11 +101,24 @@ section. On real hardware `sdmc:/` is the SD card root:
 - The LAN sign-in page needs the phone/PC and the 3DS on the same subnet; guest
   networks / AP isolation block it.
 - Logs live on the SD card, not in the emulator folder: read `muse/app.log` from
-  a PC card reader if the console shows an error.
+  a PC card reader if the console shows an error, or fetch `/diag` while the
+  sign-in page is up.
+- If the gateway answers `HTTP 502/503/504` (e.g. `gateway refused the upgrade
+  (HTTP 502: … x-hatch-resolution-status: fail_ip_registry_not_found)`), the
+  Muse VM is asleep. The app wakes it by itself: it calls
+  `POST https://muse.ai/api/hatch/vm/wake` with the stored `hatch_sess` cookie
+  (the same request the web client makes before dialling the gateway; the
+  route requires the browser `Sec-Fetch-Site/Mode/Dest` headers), then retries
+  the upgrade every 3 s for up to 150 s while the top/bottom screens show
+  `Waking Muse VM… <n> s`. `X` retries immediately. If wake is refused (e.g.
+  HTTP 403) or the VM still does not answer, the sign-in page opens with the
+  error card; waking the VM on muse.ai and pressing `X` then connects.
 
 ### Test checklist on hardware
 
 - [ ] Boot: crisp UI, Jolly, QR code, no `Wi-Fi failed to start`
+- [ ] Top-right of the top screen shows battery percentage + glyph; plugging/unplugging the charger switches to the blue bolt within ~5 s
+- [ ] With the Muse VM asleep: boot shows `Waking Muse VM… <n> s` and connects by itself once the VM boots; `X` retries immediately
 - [ ] `curl http://<3ds-ip>:8080/` from the PC returns the sign-in page
 - [ ] Wrong cookie -> rejected (HTTP 401) and the sign-in screen returns
 - [ ] Real cookie -> status Online; `A` -> software keyboard -> streaming reply
@@ -118,12 +139,22 @@ section. On real hardware `sdmc:/` is the SD card root:
    chain (`GET /api/session`, `POST /api/hatch/token`), dials
    `wss://hatch.metaaivm.com/v1/noise` (Noise_XX_25519_AESGCM_SHA256), registers
    as a gadget (`link.register` on `POST /link-control`) and subscribes to chat
-   events (`POST /chat/subscribe`).
+   events (`POST /chat/subscribe`). If the gateway answers 502/503/504 the VM
+   is suspended: the app calls `POST /api/hatch/vm/wake` and retries until the
+   VM is up (see Hardware notes).
 4. If muse.ai rejects the cookie the console forgets it and reopens sign-in.
 
 ## Screens
 
 Top screen (light app canvas `#FFFFFF` -> `#F7F7F8`)
+- Build version: a small label at the top-left, e.g. `v0.1.0 • d8157fc`
+  (the git commit, with `-dirty` when built from uncommitted changes).
+- Battery: at the top-right of the same strip, a small rounded battery glyph
+  filled to the 3DS charge level (5 bars) with a percentage readout, e.g.
+  `80%`. The fill and text turn amber at 40% and red at 20% or less; while the
+  charger is plugged in the fill is blue with a small bolt between the
+  percentage and the glyph. Polled from PTMU every 5 s; hidden if the level
+  cannot be read.
 - Header: round white logo pill with the Muse squiggle (left), white card with
   Jolly's face badge (or a round crop of your Muse avatar's head) overlapping
   its top edge and "Muse" + a status subtitle such as
@@ -169,7 +200,9 @@ Rotated screens are not a squashed landscape frame: the UI reflows to a
 portrait canvas (top 240x400, bottom 240x320) and the citro2d view matrix
 (`C2D_ViewTranslate` + `C2D_ViewRotate`) turns it onto the physical 400x240 /
 320x240 screens 1:1, so text stays pixel-crisp. The portrait layout keeps the
-same header (logo + status pills on one row, "Muse" card underneath), centres
+same header (logo + status pills on one row, "Muse" card underneath), keeps
+the build-version label and battery indicator in the strip above that row,
+centres
 the sign-in steps above the QR card, gives Jolly more height on the home
 screen, and widens the chat view to 284 px with narrower bubbles.
 
@@ -263,7 +296,7 @@ client can browse them and chat in any of them:
   selected chat, `B` closes, up/down navigates (hold repeats), touch taps a row
   or drags to scroll
 - `L` / `R` — hold to record a voice note, release to send it
-- `X` — reconnect
+- `X` — reconnect (also retries immediately while waking a sleeping Muse VM)
 - `Y` — forget cookie and sign in again
 - `SELECT` — rotate both screens 90 degrees (upright / clockwise / counter-clockwise); turns auto-rotate off if it was on
 - `ZL` — toggle auto-rotate (screens follow how the console is held, via the motion sensor)

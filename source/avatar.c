@@ -148,9 +148,9 @@ static int decode_and_show(const uint8_t *jpeg, size_t len)
         return -1;
     }
     matte_white(rgba, w, h);
-    ui_set_avatar(rgba, w, h);
+    int shown = ui_set_avatar(rgba, w, h) == 0;
     stbi_image_free(rgba);
-    return 0;
+    return shown ? 0 : -1;
 }
 
 void avatar_init(void)

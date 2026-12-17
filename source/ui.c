@@ -18,6 +18,15 @@
 #include "ui_logo.h"
 #include "muse_link.h"
 #include "qrcode.h"
+#include "version.h"
+#if defined(__has_include)
+# if __has_include("muse_version.h")
+#  include "muse_version.h"
+# endif
+#endif
+#ifndef MUSE_BUILD_VERSION
+#define MUSE_BUILD_VERSION "dev"
+#endif
 
 // Landscape (upright) canvas sizes, and the portrait canvas used when the
 // screens are rotated: the UI is then laid out 240 wide and turned onto the
@@ -864,54 +873,71 @@ static void avatar_build_badge(const uint8_t *src, int sw, int sh, uint8_t *dst)
     }
 }
 
-void ui_set_avatar(const uint8_t *rgba, int w, int h)
+int ui_set_avatar(const uint8_t *rgba, int w, int h)
 {
     if (!rgba || w < 8 || h < 8)
-        return;
+        return -1;
     uint8_t *full = (uint8_t *)malloc((size_t)AVATAR_TEX_SIZE * AVATAR_TEX_SIZE * 4);
     uint8_t *badge = (uint8_t *)malloc((size_t)AVATAR_BADGE_SIZE * AVATAR_BADGE_SIZE * 4);
     if (!full || !badge) {
         free(full);
         free(badge);
-        return;
+        return -1;
     }
     avatar_resample(rgba, w, h, full, AVATAR_TEX_SIZE, AVATAR_TEX_SIZE);
     avatar_build_badge(full, AVATAR_TEX_SIZE, AVATAR_TEX_SIZE, badge);
-    ui_clear_avatar();
-    if (C3D_TexInit(&s_avatar_tex, AVATAR_TEX_SIZE, AVATAR_TEX_SIZE, GPU_RGBA8)) {
-        C3D_TexUpload(&s_avatar_tex, full);
-        swizzle_atlas_rgba8((u8 *)s_avatar_tex.data, full, AVATAR_TEX_SIZE, AVATAR_TEX_SIZE);
-        C3D_TexFlush(&s_avatar_tex);
-        C3D_TexSetFilter(&s_avatar_tex, GPU_LINEAR, GPU_LINEAR);
-        C3D_TexSetWrap(&s_avatar_tex, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
-        s_avatar_sub.width = AVATAR_TEX_SIZE;
-        s_avatar_sub.height = AVATAR_TEX_SIZE;
-        s_avatar_sub.left = 0.0f;
-        s_avatar_sub.top = 1.0f;
-        s_avatar_sub.right = 1.0f;
-        s_avatar_sub.bottom = 0.0f;
-        s_avatar_img.tex = &s_avatar_tex;
-        s_avatar_img.subtex = &s_avatar_sub;
-        s_avatar_on = 1;
+
+    // Build both textures before touching the live pair, so a failed upload
+    // keeps the previous avatar (or Jolly) on screen.
+    C3D_Tex new_full = {0};
+    C3D_Tex new_badge = {0};
+    if (!C3D_TexInit(&new_full, AVATAR_TEX_SIZE, AVATAR_TEX_SIZE, GPU_RGBA8)) {
+        free(full);
+        free(badge);
+        return -1;
     }
-    if (C3D_TexInit(&s_avatar_badge_tex, AVATAR_BADGE_SIZE, AVATAR_BADGE_SIZE, GPU_RGBA8)) {
-        C3D_TexUpload(&s_avatar_badge_tex, badge);
-        swizzle_atlas_rgba8((u8 *)s_avatar_badge_tex.data, badge, AVATAR_BADGE_SIZE, AVATAR_BADGE_SIZE);
-        C3D_TexFlush(&s_avatar_badge_tex);
-        C3D_TexSetFilter(&s_avatar_badge_tex, GPU_LINEAR, GPU_LINEAR);
-        C3D_TexSetWrap(&s_avatar_badge_tex, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
-        s_avatar_badge_sub.width = AVATAR_BADGE_SIZE;
-        s_avatar_badge_sub.height = AVATAR_BADGE_SIZE;
-        s_avatar_badge_sub.left = 0.0f;
-        s_avatar_badge_sub.top = 1.0f;
-        s_avatar_badge_sub.right = 1.0f;
-        s_avatar_badge_sub.bottom = 0.0f;
-        s_avatar_badge_img.tex = &s_avatar_badge_tex;
-        s_avatar_badge_img.subtex = &s_avatar_badge_sub;
-        s_avatar_badge_on = 1;
+    C3D_TexUpload(&new_full, full);
+    swizzle_atlas_rgba8((u8 *)new_full.data, full, AVATAR_TEX_SIZE, AVATAR_TEX_SIZE);
+    C3D_TexFlush(&new_full);
+    C3D_TexSetFilter(&new_full, GPU_LINEAR, GPU_LINEAR);
+    C3D_TexSetWrap(&new_full, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
+    if (!C3D_TexInit(&new_badge, AVATAR_BADGE_SIZE, AVATAR_BADGE_SIZE, GPU_RGBA8)) {
+        C3D_TexDelete(&new_full);
+        free(full);
+        free(badge);
+        return -1;
     }
+    C3D_TexUpload(&new_badge, badge);
+    swizzle_atlas_rgba8((u8 *)new_badge.data, badge, AVATAR_BADGE_SIZE, AVATAR_BADGE_SIZE);
+    C3D_TexFlush(&new_badge);
+    C3D_TexSetFilter(&new_badge, GPU_LINEAR, GPU_LINEAR);
+    C3D_TexSetWrap(&new_badge, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
     free(full);
     free(badge);
+
+    ui_clear_avatar();
+    s_avatar_tex = new_full;
+    s_avatar_sub.width = AVATAR_TEX_SIZE;
+    s_avatar_sub.height = AVATAR_TEX_SIZE;
+    s_avatar_sub.left = 0.0f;
+    s_avatar_sub.top = 1.0f;
+    s_avatar_sub.right = 1.0f;
+    s_avatar_sub.bottom = 0.0f;
+    s_avatar_img.tex = &s_avatar_tex;
+    s_avatar_img.subtex = &s_avatar_sub;
+    s_avatar_on = 1;
+
+    s_avatar_badge_tex = new_badge;
+    s_avatar_badge_sub.width = AVATAR_BADGE_SIZE;
+    s_avatar_badge_sub.height = AVATAR_BADGE_SIZE;
+    s_avatar_badge_sub.left = 0.0f;
+    s_avatar_badge_sub.top = 1.0f;
+    s_avatar_badge_sub.right = 1.0f;
+    s_avatar_badge_sub.bottom = 0.0f;
+    s_avatar_badge_img.tex = &s_avatar_badge_tex;
+    s_avatar_badge_img.subtex = &s_avatar_badge_sub;
+    s_avatar_badge_on = 1;
+    return 0;
 }
 
 void ui_clear_avatar(void)
@@ -1321,6 +1347,75 @@ static const char *side_subtitle(const ui_state_t *st)
     return status_subtitle(st);
 }
 
+// Small build label in the free strip above the header pills, e.g.
+// "v0.1.0 • d8157fc" (with a -dirty suffix for local edits).
+static void draw_build_version(void)
+{
+    char line[128], fitted[128];
+    snprintf(line, sizeof(line), "v" MUSE_APP_VERSION "  \xE2\x80\xA2  " MUSE_BUILD_VERSION);
+    fit_text(F_SMALL, line, top_w() - 20.0f, fitted, sizeof(fitted));
+    text_draw(F_SMALL, 10.0f, 0.0f, COL_DIM2, 1.0f, fitted);
+}
+
+// Battery indicator in the free strip at the top-right of the top screen:
+// a small rounded battery glyph filled to the PTMU level (0..5), the
+// percentage readout to its left and a bolt while charging. Hidden when the
+// level is unknown (PTMU unavailable or not polled yet).
+static void draw_battery(const ui_state_t *st)
+{
+    if (st->battery_level < 0)
+        return;
+    int lvl = st->battery_level;
+    if (lvl > 5)
+        lvl = 5;
+    int charging = st->battery_charging ? 1 : 0;
+    char txt[8];
+    snprintf(txt, sizeof(txt), "%d%%", lvl * 20);
+
+    float right = top_w() - (ui_portrait() ? 10.0f : 14.0f);
+    float body_w = 20.0f, body_h = 10.0f, nub_w = 2.0f;
+    float ix = right - body_w - nub_w - 0.5f;
+    float iy = ui_portrait() ? 1.0f : 2.0f;
+
+    u32 fill;
+    if (charging)
+        fill = COL_ACCENT;
+    else if (lvl <= 1)
+        fill = COL_ERROR;
+    else if (lvl == 2)
+        fill = COL_AMBER;
+    else
+        fill = COL_GREEN;
+
+    // terminal nub, outline and inner well
+    rrect(ix + body_w + 0.5f, iy + body_h / 2 - 2.2f, nub_w, 4.4f, 1.0f, COL_DIM2);
+    rrect(ix, iy, body_w, body_h, 3.0f, COL_DIM2);
+    rrect(ix + 1.0f, iy + 1.0f, body_w - 2.0f, body_h - 2.0f, 2.0f, COL_SURFACE);
+
+    // charge bars: one fifth of the interior per PTMU level
+    float in_x = ix + 2.0f, in_y = iy + 2.0f;
+    float in_w = body_w - 4.0f, in_h = body_h - 4.0f;
+    if (lvl > 0) {
+        rrect(in_x, in_y, in_w * (float)lvl / 5.0f, in_h, 1.0f, fill);
+    } else if (charging) {
+        rrect(in_x, in_y, 2.0f, in_h, 0.9f, fill);
+    }
+
+    // percent readout left of the glyph (a small bolt sits between them while
+    // charging)
+    float tw = text_w(F_SMALL, txt);
+    float tx = ix - 4.0f - (charging ? 7.5f : 0.0f) - tw;
+    u32 tcol = (!charging && lvl <= 1) ? COL_ERROR : COL_DIM;
+    text_draw(F_SMALL, tx, 0.0f, tcol, 1.0f, txt);
+
+    if (charging) {
+        float bx = ix - 7.6f, cy = iy + body_h / 2.0f;
+        capsule(bx + 1.6f, cy - 3.4f, bx - 1.4f, cy + 0.1f, 0.95f, COL_ACCENT);
+        capsule(bx - 1.4f, cy, bx + 1.4f, cy, 0.95f, COL_ACCENT);
+        capsule(bx + 1.4f, cy - 0.1f, bx - 1.6f, cy + 3.4f, 0.95f, COL_ACCENT);
+    }
+}
+
 static void draw_top_header(const ui_state_t *st, unsigned now_ms)
 {
     int side = s_chat_is_side;
@@ -1501,6 +1596,7 @@ static void draw_top_home(const ui_state_t *st, unsigned now_ms)
         text_centered(F_SMALL, cx, pt ? 310.0f : 196.0f, COL_DIM, 1.0f, "for Nintendo 3DS");
 
         const char *hint = NULL;
+        char hint_buf[96];
         if (st->recording)
             hint = "Release to send  \xE2\x80\xA2  up to 15 s";
         else if (st->connected && !thinking)
@@ -1508,9 +1604,11 @@ static void draw_top_home(const ui_state_t *st, unsigned now_ms)
                                         : "Hold L/R to talk  \xE2\x80\xA2  SELECT rotates")
                       : (st->autorotate ? "Press A to type  \xE2\x80\xA2  Hold L/R to talk  \xE2\x80\xA2  Auto-rotate"
                                         : "Press A to type  \xE2\x80\xA2  Hold L/R to talk  \xE2\x80\xA2  SELECT rotates");
-        else if (!st->connected && st->status == MUSE_STATUS_CONNECTING)
-            hint = "Hang tight, this takes a few seconds";
-        else if (!st->connected && st->have_cookie)
+        else if (!st->connected && st->status == MUSE_STATUS_CONNECTING) {
+            fit_text(F_SMALL, st->detail[0] ? st->detail : "Hang tight, this takes a few seconds",
+                     top_w() - 40.0f, hint_buf, sizeof(hint_buf));
+            hint = hint_buf;
+        } else if (!st->connected && st->have_cookie)
             hint = "Press X to reconnect";
         else if (!st->connected)
             hint = "Press A to sign in";
@@ -1547,6 +1645,8 @@ static void draw_top(const ui_state_t *st, unsigned now_ms)
     vgradient(0, 0, top_w(), top_h(), COL_BG_TOP, COL_BG_TOP2);
 
     draw_top_header(st, now_ms);
+    draw_build_version();
+    draw_battery(st);
     if (st->signin_active)
         draw_top_signin(st, now_ms);
     else
@@ -1801,6 +1901,7 @@ static void draw_empty_state(const ui_state_t *st, unsigned now_ms)
 
     const char *title;
     const char *sub;
+    char sub_buf[96];
     u32 sub_col = COL_DIM2;
     if (st->signin_active) {
         title = "Waiting for sign-in";
@@ -1816,7 +1917,9 @@ static void draw_empty_state(const ui_state_t *st, unsigned now_ms)
         sub = "Press A to type, hold L/R to talk";
     } else if (st->status == MUSE_STATUS_CONNECTING) {
         title = "Connecting";
-        sub = "Hang tight, this takes a few seconds";
+        fit_text(F_SMALL, st->detail[0] ? st->detail : "Hang tight, this takes a few seconds",
+                 bot_w() - 30.0f, sub_buf, sizeof(sub_buf));
+        sub = sub_buf;
     } else if (st->error[0]) {
         title = "Offline";
         sub = "Check the message on the top screen";

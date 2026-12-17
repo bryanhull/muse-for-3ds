@@ -3,12 +3,22 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #include "ws.h"
 #include "net.h"
 #include "platform.h"
 
 static int ws_send_frame(ws_t *ws, uint8_t opcode, const uint8_t *data, size_t len);
+
+static char s_ws_resp[256] = "";
+
+// One-line summary of the last upgrade response head (status line plus any
+// x-hatch-resolution-status header), for error messages.
+const char *ws_last_response(void)
+{
+    return s_ws_resp;
+}
 
 static uint32_t ws_rand32(void)
 {
@@ -92,6 +102,40 @@ int ws_connect(ws_t *ws, tls_t *tls, const char *host, const char *path,
         if (sp)
             status = atoi(sp + 1);
     }
+
+    // Summarise the response head (status line + x-hatch-resolution-status)
+    // so a refused upgrade can be diagnosed from the error text / app.log.
+    s_ws_resp[0] = '\0';
+    if (head_end > 0) {
+        size_t w = 0;
+        int first_line = 1;
+        const char *p = (const char *)ws->rx;
+        const char *end = p + head_end;
+        while (p < end && w + 2 < sizeof(s_ws_resp)) {
+            const char *nl = p;
+            while (nl + 1 < end && !(nl[0] == '\r' && nl[1] == '\n'))
+                nl++;
+            size_t ll = (size_t)(nl - p);
+            int keep = first_line || (ll >= 27 && strncasecmp(p, "x-hatch-resolution-status:", 26) == 0);
+            if (keep && ll > 0) {
+                if (w)
+                    s_ws_resp[w++] = ' ';
+                size_t copy = ll;
+                if (copy > sizeof(s_ws_resp) - 1 - w)
+                    copy = sizeof(s_ws_resp) - 1 - w;
+                for (size_t i = 0; i < copy; i++) {
+                    char c = p[i];
+                    s_ws_resp[w++] = (c >= 0x20 && c < 0x7F) ? c : ' ';
+                }
+            }
+            first_line = 0;
+            p = nl + 2;
+            if (p >= end)
+                break;
+        }
+        s_ws_resp[w] = '\0';
+    }
+
     // Shift any leftover bytes (an early server frame) to the front.
     if (head_end < ws->rx_len) {
         memmove(ws->rx, ws->rx + head_end, ws->rx_len - head_end);

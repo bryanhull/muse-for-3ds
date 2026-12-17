@@ -68,9 +68,18 @@ int muse_web_signin(const char *cookie, char *err, size_t err_cap);
 
 // Full session connect (blocking): TLS -> WS upgrade -> Noise XX ->
 // POST /link-control -> link.register -> POST /chat/subscribe.
-// Returns 0 ok, -1 failure (err filled).
+// Returns 0 ok, -1 failure (err filled), or MUSE_CONNECT_ASLEEP when the
+// gateway answered 502/503/504 (Muse VM suspended: wake it and retry).
+#define MUSE_CONNECT_ASLEEP (-3)
 int muse_connect(char *err, size_t err_cap);
 void muse_disconnect(void);
+
+// Ask muse.ai to start the user's suspended VM: POST /api/hatch/vm/wake with
+// the hatch_sess cookie, the same call the web client makes before dialling
+// the gateway (the route requires the browser Sec-Fetch-* headers).
+// retry_count counts wake requests in the current reconnect cycle (0 first).
+// Returns 0 accepted (HTTP 200), -1 refused (4xx), -2 transport/other error.
+int muse_wake_vm(int retry_count, char *err, size_t err_cap);
 
 // Pump inbound traffic for up to timeout_ms.
 // Returns 0 ok (including timeout), -1 connection lost.

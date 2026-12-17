@@ -15,10 +15,32 @@
 #include "signin_server.h"
 #include "muse_link.h"
 #include "net.h"
+#include "version.h"
+#if defined(__has_include)
+# if __has_include("muse_version.h")
+#  include "muse_version.h"
+# endif
+#endif
+#ifndef MUSE_BUILD_VERSION
+#define MUSE_BUILD_VERSION "dev"
+#endif
+
+#define DIAG_LOG_TAIL 12000
 
 static int g_listen_fd = -1;
+static char g_last_error[256] = "";
 
-static const char PAGE_FORM[] =
+void signin_server_set_error(const char *msg)
+{
+    if (!msg)
+        msg = "";
+    snprintf(g_last_error, sizeof(g_last_error), "%s", msg);
+}
+
+// First half of the sign-in page (up to the subtitle); the error card is
+// spliced in between this and PAGE_FORM_B so the page always shows why the
+// last connection attempt failed.
+static const char PAGE_FORM_A[] =
     "<!doctype html><html><head><meta charset=utf-8>"
     "<meta name=viewport content=\"width=device-width,initial-scale=1\">"
     "<title>Muse for 3DS - sign in</title>"
@@ -39,10 +61,17 @@ static const char PAGE_FORM[] =
     "background:#0064d4;color:#fff;font-weight:600;cursor:pointer}"
     "button:active{background:#0040dc}"
     "code{background:#f0f0f2;padding:2px 6px;border-radius:6px;word-break:break-all;font-size:13px}"
+    ".err{background:#fff1f2;border:1px solid #fecdd3;border-radius:16px;padding:14px 16px;"
+    "margin:0 0 14px;font-size:14px;line-height:1.45;color:#b4232f;word-break:break-word;"
+    "font-family:ui-monospace,Menlo,Consolas,monospace}"
+    ".err b{display:block;font-family:system-ui,-apple-system,sans-serif;font-size:12px;"
+    "text-transform:uppercase;letter-spacing:.04em;margin-bottom:4px;color:#d22f3c}"
     ".foot{color:#88898b;font-size:13px;text-align:center;margin:16px 0 0;line-height:1.45}"
     "</style></head><body><main>"
     "<h1>Muse on your 3DS</h1>"
-    "<p class=sub>Paste your muse.ai session cookie to sign the console in.</p>"
+    "<p class=sub>Paste your muse.ai session cookie to sign the console in.</p>";
+
+static const char PAGE_FORM_B[] =
     "<div class=card><ol>"
     "<li>On a computer, open <b>muse.ai</b> and sign in.</li>"
     "<li>Open the browser developer tools (F12) &rarr; <b>Application</b> &rarr; <b>Cookies</b> &rarr; <b>https://muse.ai</b>.</li>"
@@ -74,18 +103,10 @@ static const char PAGE_BAD[] =
     "<p style=\"color:#6b6e73;line-height:1.45;margin:0\">Go back and paste only the value of "
     "<code style=\"background:#f0f0f2;padding:2px 6px;border-radius:6px\">hatch_sess</code>.</p></div></body></html>";
 
-static int send_all(int fd, const char *data, size_t len)
-{
-    size_t off = 0;
-    while (off < len) {
-        int n = send(fd, data + off, len - off, 0);
-        if (n <= 0)
-            return -1;
-        off += (size_t)n;
-    }
-    return 0;
-}
-
+// Send a complete HTTP response. Accepted sockets on the 3DS are non-blocking
+// and lwIP's send buffer is only about one segment, so a bare send() loop
+// returns a short count / EAGAIN on pages like PAGE_FORM; net_write_all waits
+// for POLLOUT and retries until every byte is queued.
 static void send_response(int fd, const char *status, const char *ctype, const char *body, size_t len)
 {
     char head[256];
@@ -93,8 +114,112 @@ static void send_response(int fd, const char *status, const char *ctype, const c
                       "HTTP/1.1 %s\r\nContent-Type: %s\r\nContent-Length: %u\r\n"
                       "Cache-Control: no-store\r\nConnection: close\r\n\r\n",
                       status, ctype, (unsigned)len);
-    if (send_all(fd, head, (size_t)hl) == 0)
-        send_all(fd, body, len);
+    if (net_write_all(fd, head, (size_t)hl, 2000) < 0)
+        return;
+    net_write_all(fd, body, len, 2000);
+}
+
+// Half-close and wait (briefly) for the peer to close its side before the fd
+// is released, so lwIP flushes the queued response instead of resetting the
+// connection on close().
+static void finish_response(int fd)
+{
+    shutdown(fd, SHUT_WR);
+    uint32_t deadline = net_now_ms() + 500;
+    for (;;) {
+        int left = (int32_t)(deadline - net_now_ms());
+        if (left <= 0)
+            break;
+        struct pollfd pfd;
+        pfd.fd = fd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        if (poll(&pfd, 1, left) <= 0)
+            break;
+        char sink[128];
+        if (recv(fd, sink, sizeof(sink), 0) <= 0)
+            break;
+    }
+}
+
+// Escape text for HTML body content (the error string is device/network data).
+static void html_escape(const char *in, char *out, size_t cap)
+{
+    size_t w = 0;
+    for (const char *p = in; *p && w + 7 < cap; p++) {
+        const char *rep = NULL;
+        switch (*p) {
+        case '&': rep = "&amp;"; break;
+        case '<': rep = "&lt;"; break;
+        case '>': rep = "&gt;"; break;
+        case '"': rep = "&quot;"; break;
+        case '\'': rep = "&#39;"; break;
+        default: break;
+        }
+        if (rep) {
+            size_t n = strlen(rep);
+            memcpy(out + w, rep, n);
+            w += n;
+        } else {
+            out[w++] = *p;
+        }
+    }
+    out[w] = '\0';
+}
+
+// GET / - the sign-in form, with the last connection error shown above it so
+// a failed sign-in attempt can be diagnosed from a browser.
+static void send_form_page(int fd)
+{
+    char esc[1600];
+    html_escape(g_last_error, esc, sizeof(esc));
+    char errcard[1792];
+    errcard[0] = '\0';
+    if (esc[0])
+        snprintf(errcard, sizeof(errcard),
+                 "<div class=err><b>Last connection error</b>%s</div>", esc);
+    size_t cap = strlen(PAGE_FORM_A) + strlen(errcard) + strlen(PAGE_FORM_B) + 1;
+    char *page = (char *)malloc(cap);
+    if (!page)
+        return;
+    int n = snprintf(page, cap, "%s%s%s", PAGE_FORM_A, errcard, PAGE_FORM_B);
+    if (n > 0)
+        send_response(fd, "200 OK", "text/html; charset=utf-8", page, (size_t)n);
+    free(page);
+}
+
+// GET /diag - plain-text diagnostics for remote triage: build id, the last
+// connection error, and the tail of sdmc:/muse/app.log.
+static void send_diag(int fd)
+{
+    const size_t cap = DIAG_LOG_TAIL + 512;
+    char *buf = (char *)malloc(cap);
+    if (!buf)
+        return;
+    int n = snprintf(buf, cap, "version: v" MUSE_APP_VERSION " %s\nerror: %s\n--- app.log (tail) ---\n",
+                     MUSE_BUILD_VERSION, g_last_error[0] ? g_last_error : "(none)");
+    if (n < 0)
+        n = 0;
+    FILE *f = fopen("sdmc:/muse/app.log", "rb");
+    if (f) {
+        if (fseek(f, 0, SEEK_END) == 0) {
+            long sz = ftell(f);
+            long start = sz > DIAG_LOG_TAIL ? sz - DIAG_LOG_TAIL : 0;
+            if (sz > 0 && fseek(f, start, SEEK_SET) == 0) {
+                size_t got = fread(buf + n, 1, DIAG_LOG_TAIL, f);
+                n += (int)got;
+            }
+        }
+        fclose(f);
+    } else {
+        int m = snprintf(buf + n, cap - (size_t)n, "(no sdmc:/muse/app.log)\n");
+        if (m > 0)
+            n += m;
+    }
+    if ((size_t)n > cap)
+        n = (int)cap;
+    send_response(fd, "200 OK", "text/plain; charset=utf-8", buf, (size_t)n);
+    free(buf);
 }
 
 static int hexval(int c)
@@ -250,12 +375,16 @@ int signin_server_poll(void)
                 } else {
                     send_response(cfd, "400 Bad Request", "text/html; charset=utf-8", PAGE_BAD, sizeof(PAGE_BAD) - 1);
                 }
+            } else if (strncmp(req, "GET /diag", 9) == 0) {
+                send_diag(cfd);
             } else if (strncmp(req, "GET ", 4) == 0) {
-                send_response(cfd, "200 OK", "text/html; charset=utf-8", PAGE_FORM, sizeof(PAGE_FORM) - 1);
+                send_form_page(cfd);
             } else {
                 send_response(cfd, "404 Not Found", "text/plain", "not found", 9);
             }
         }
+        if (header_done > 0)
+            finish_response(cfd);
         close(cfd);
         if (got_cookie)
             break;

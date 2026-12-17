@@ -17,6 +17,8 @@ typedef struct {
     float record_level;     // 0..1 recent mic level (for the meter)
     unsigned record_ms;     // how long the current recording has run
     int autorotate;         // 1 when the motion sensor drives the rotation
+    int battery_level;      // PTMU charge bars 0..5, -1 when unknown (hidden)
+    int battery_charging;   // 1 while the charger is plugged in
 } ui_state_t;
 
 void ui_init(void);
@@ -69,7 +71,8 @@ void ui_toast(const char *text, unsigned now_ms);
 // RGBA pixels (top-down rows, straight alpha). When set, the picture replaces
 // the procedural Jolly mascot on the home/empty states and its head crop
 // replaces the round header badge. ui_clear_avatar() restores Jolly.
-void ui_set_avatar(const uint8_t *rgba, int w, int h);
+// Returns 0 on success, -1 on failure (any existing avatar is preserved).
+int ui_set_avatar(const uint8_t *rgba, int w, int h);
 void ui_clear_avatar(void);
 int ui_has_avatar(void);
 

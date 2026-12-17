@@ -33,6 +33,12 @@
 static ui_state_t g_ui;
 static FILE *g_logfile = NULL;
 
+// Battery indicator (PTMU charge bars 0..5 + charging flag), refreshed every
+// few seconds and shown at the top-right of the top screen.
+static int g_ptmu_ok = 0;
+static int g_ptmu_failed = 0;
+static unsigned g_batt_poll_ms = 0;
+
 // Screen rotation settings (sdmc:/muse/rotation.txt holds the manual
 // orientation, autorotate.txt the motion-sensor toggle).
 static int g_autorotate = 0;
@@ -60,6 +66,28 @@ static void filelog(const char *fmt, ...)
     va_end(ap);
     fputc('\n', g_logfile);
     fflush(g_logfile);
+}
+
+static void battery_poll(unsigned now_ms, int force)
+{
+    if (!g_ptmu_ok) {
+        if (g_ptmu_failed)
+            return;
+        if (R_FAILED(ptmuInit())) {
+            g_ptmu_failed = 1;
+            filelog("battery: ptmu unavailable");
+            return;
+        }
+        g_ptmu_ok = 1;
+    }
+    if (!force && (int32_t)(now_ms - g_batt_poll_ms) < 5000)
+        return;
+    g_batt_poll_ms = now_ms;
+    u8 lvl = 0, chg = 0;
+    if (R_SUCCEEDED(PTMU_GetBatteryLevel(&lvl)) && lvl <= 5)
+        g_ui.battery_level = (int)lvl;
+    if (R_SUCCEEDED(PTMU_GetBatteryChargeState(&chg)))
+        g_ui.battery_charging = chg ? 1 : 0;
 }
 
 static void update_signin_url(void)
@@ -356,22 +384,95 @@ static void start_signin(void)
 
 static unsigned g_avatar_fetch_ms = 0;
 
+// --- sleeping Muse VM ------------------------------------------------------
+// When the gateway answers 502/503/504 the VM is suspended. Ask muse.ai to
+// start it (POST /api/hatch/vm/wake, the call the web client makes before it
+// dials the gateway) and keep retrying the upgrade from the main loop, showing
+// progress on screen, until the VM is up (up to WAKE_MAX_MS).
+#define WAKE_MAX_MS (150 * 1000)
+#define WAKE_RETRY_MS 3000
+static int g_waking = 0;
+static unsigned g_wake_started_ms = 0;
+static unsigned g_wake_next_ms = 0;
+static int g_wake_attempts = 0;
+
+static void wake_failed(const char *msg)
+{
+    g_waking = 0;
+    g_ui.status = MUSE_STATUS_ERROR;
+    snprintf(g_ui.error, sizeof(g_ui.error), "%s", msg);
+    signin_server_set_error(g_ui.error);
+    filelog("vm wake failed: %s", msg);
+    on_log("wake failed");
+}
+
+// Ask muse.ai to start the VM. Returns 1 when the request was accepted or only
+// failed at transport level (keep waiting), 0 when refused (wake_failed set).
+static int wake_request(int retry_count)
+{
+    char werr[96] = "";
+    int wrc = muse_wake_vm(retry_count, werr, sizeof(werr));
+    if (wrc == 0) {
+        signin_server_set_error("");
+        return 1;
+    }
+    if (wrc == -1) {
+        char msg[140];
+        snprintf(msg, sizeof(msg), "Muse VM is asleep and muse.ai refused to wake it (%.80s)", werr);
+        wake_failed(msg);
+        return 0;
+    }
+    filelog("vm wake request failed: %s", werr);
+    return 1;
+}
+
 static void try_connect(void)
 {
     char err[200] = "";
-    g_ui.error[0] = '\0';
-    g_ui.status = MUSE_STATUS_CONNECTING;
-    snprintf(g_ui.detail, sizeof(g_ui.detail), "connecting...");
-    if (muse_connect(err, sizeof(err)) == 0) {
+    if (!g_waking) {
+        g_ui.error[0] = '\0';
+        g_ui.status = MUSE_STATUS_CONNECTING;
+        snprintf(g_ui.detail, sizeof(g_ui.detail), "connecting...");
+    }
+    int rc = muse_connect(err, sizeof(err));
+    if (rc == 0) {
+        g_waking = 0;
         g_ui.connected = 1;
         g_ui.error[0] = '\0';
+        signin_server_set_error("");
         // Refresh the current Muse avatar from the VM's Gadget API.
         avatar_on_connected(muse_vm_id());
         muse_fetch_avatar();
         g_avatar_fetch_ms = net_now_ms();
+        return;
+    }
+    g_ui.connected = 0;
+    if (rc == MUSE_CONNECT_ASLEEP) {
+        unsigned now = net_now_ms();
+        if (!g_waking) {
+            g_waking = 1;
+            g_wake_started_ms = now;
+            g_wake_attempts = 0;
+            g_ui.error[0] = '\0';
+            g_ui.status = MUSE_STATUS_CONNECTING;
+            snprintf(g_ui.detail, sizeof(g_ui.detail), "Waking Muse VM...");
+            filelog("vm asleep (%s): asking muse.ai to wake it", err);
+            if (wake_request(0))
+                g_wake_attempts = 1;
+        } else {
+            // Still asleep: nudge the wake again with the next retry count.
+            filelog("vm still asleep: %s", err);
+            if (wake_request(g_wake_attempts))
+                g_wake_attempts++;
+        }
+        if (g_waking) {
+            g_wake_next_ms = net_now_ms() + WAKE_RETRY_MS;
+            snprintf(g_ui.detail, sizeof(g_ui.detail), "Waking Muse VM...");
+        }
     } else {
-        g_ui.connected = 0;
+        g_waking = 0;
         snprintf(g_ui.error, sizeof(g_ui.error), "%s", err[0] ? err : "connection failed");
+        signin_server_set_error(g_ui.error);
         filelog("connect failed: %s", g_ui.error);
         on_log("connect failed");
     }
@@ -397,6 +498,7 @@ int main(int argc, char **argv)
 
     memset(&g_ui, 0, sizeof(g_ui));
     g_ui.status = MUSE_STATUS_IDLE;
+    g_ui.battery_level = -1; // hidden until the first PTMU read succeeds
     snprintf(g_ui.detail, sizeof(g_ui.detail), "starting...");
 
     if (voice_init() != 0)
@@ -414,6 +516,7 @@ int main(int argc, char **argv)
     g_ui.autorotate = g_autorotate;
     if (g_autorotate && motion_init() != 0)
         filelog("motion: accelerometer unavailable");
+    battery_poll(net_now_ms(), 1);
 
     muse_callbacks_t cbs = {on_status, on_delta, on_done, on_log, on_heard,
                             on_chats, on_history_begin, on_history_msg, on_history_end,
@@ -443,13 +546,13 @@ int main(int argc, char **argv)
     if (g_ui.have_cookie) {
         ui_draw(&g_ui, net_now_ms());
         try_connect();
-        if (!g_ui.connected) {
+        if (!g_ui.connected && !g_waking) {
             if (strstr(g_ui.error, "cookie rejected"))
                 remove("sdmc:/muse/cookie.txt");
             g_ui.have_cookie = 0;
         }
     }
-    if (!g_ui.connected && !g_ui.signin_active)
+    if (!g_ui.connected && !g_ui.signin_active && !g_waking)
         start_signin();
 
     while (aptMainLoop()) {
@@ -471,6 +574,28 @@ int main(int argc, char **argv)
         // drag or tap the "Newest" chip on the touch screen. While the chat
         // picker sheet is open its keys take over instead.
         unsigned now = net_now_ms();
+        battery_poll(now, 0);
+
+        // Sleeping Muse VM: retry the gateway every few seconds, tick the
+        // on-screen wake timer, and let X retry right away. If the VM does not
+        // come up in time, fall back to the sign-in page with the error card.
+        if (g_waking) {
+            if ((int32_t)(now - g_wake_started_ms) >= WAKE_MAX_MS) {
+                char msg[160];
+                snprintf(msg, sizeof(msg),
+                         "Muse VM did not wake in %u s - open muse.ai to wake it, then press X",
+                         (unsigned)(WAKE_MAX_MS / 1000));
+                wake_failed(msg);
+                if (!g_ui.signin_active)
+                    start_signin();
+            } else if ((down & KEY_X) || (int32_t)(now - g_wake_next_ms) >= 0) {
+                try_connect();
+                down &= ~KEY_X; // consumed: do not trigger a reconnect again below
+            } else {
+                snprintf(g_ui.detail, sizeof(g_ui.detail), "Waking Muse VM... %u s",
+                         (unsigned)((now - g_wake_started_ms) / 1000));
+            }
+        }
         int picker_open = ui_chat_picker_is_open();
         if (picker_open) {
             ui_chat_picker_input(down, held, now);
@@ -524,7 +649,9 @@ int main(int argc, char **argv)
             }
         }
 
-        if (g_ui.signin_active) {
+        if (g_waking) {
+            // Waking the VM: the retry/timer logic above owns this state.
+        } else if (g_ui.signin_active) {
             if (signin_server_poll()) {
                 signin_server_stop();
                 g_ui.signin_active = 0;
@@ -672,6 +799,8 @@ int main(int argc, char **argv)
     net_exit();
     voice_shutdown();
     motion_shutdown();
+    if (g_ptmu_ok)
+        ptmuExit();
     ui_shutdown();
     if (g_logfile)
         fclose(g_logfile);

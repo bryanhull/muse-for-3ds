@@ -20,6 +20,9 @@ int https_request(const char *host, const char *method, const char *path,
 
 void http_response_free(http_response_t *resp);
 
+// Human-readable detail for the most recent https_request() transport failure.
+const char *http_last_error(void);
+
 // Percent-encode value into out (encodeURIComponent set: A-Z a-z 0-9 - _ . ! ~ * ' ( )).
 // Returns length written or -1 if it does not fit (including NUL).
 int http_url_encode(const char *value, char *out, size_t cap);

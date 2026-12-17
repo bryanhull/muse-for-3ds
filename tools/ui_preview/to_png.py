@@ -9,14 +9,12 @@ screens as the player sees them while holding the console sideways (both
 screens turned upright, side by side - top screen on the right for _cw,
 on the left for _ccw).
 """
-import glob
 import os
 import sys
 
 from PIL import Image
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-OUT = os.path.join(HERE, "out")
 W = 400
 BG = (17, 17, 18)
 
@@ -42,25 +40,39 @@ def held_view(name, t, b):
 
 
 def main():
-    tops = sorted(glob.glob(os.path.join(OUT, "*_top.ppm")))
+    scenario = sys.argv[1] if len(sys.argv) > 1 else ""
+    out_arg = sys.argv[2] if len(sys.argv) > 2 else ""
+    if not out_arg:
+        out_arg = "out"
+    out = out_arg if os.path.isabs(out_arg) else os.path.join(HERE, out_arg)
+
+    # List the directory instead of globbing OUT so paths containing square
+    # brackets or other glob metacharacters are treated literally.
+    try:
+        names = os.listdir(out)
+    except OSError:
+        names = []
+    tops = sorted(os.path.join(out, n) for n in names if n.endswith("_top.ppm"))
+    if scenario:
+        tops = [p for p in tops if os.path.basename(p)[:-8] == scenario]
     if not tops:
-        print("no frames found in", OUT)
+        print("no frames found in", out)
         return 1
     for top in tops:
         name = os.path.basename(top)[:-8]
-        bot = os.path.join(OUT, name + "_bot.ppm")
+        bot = os.path.join(out, name + "_bot.ppm")
         t = Image.open(top).convert("RGB")
         b = Image.open(bot).convert("RGB")
         sheet = Image.new("RGB", (W, 240 + 10 + 240), BG)
         sheet.paste(t, (0, 0))
         sheet.paste(b, ((W - 320) // 2, 250))
         sheet = sheet.resize((W * 2, sheet.height * 2), Image.NEAREST)
-        sheet.save(os.path.join(OUT, name + ".png"))
+        sheet.save(os.path.join(out, name + ".png"))
         if name.endswith("_cw") or name.endswith("_ccw"):
-            held_view(name, t, b).save(os.path.join(OUT, name + "_held.png"))
+            held_view(name, t, b).save(os.path.join(out, name + "_held.png"))
         os.remove(top)
         os.remove(bot)
-        print("wrote out/%s.png" % name)
+        print("wrote %s" % os.path.join(out, name + ".png"))
     return 0
 
 

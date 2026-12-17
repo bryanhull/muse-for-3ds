@@ -30,6 +30,12 @@
 
 static u32 *s_soc_buffer = NULL;
 static int s_soc_ready = 0;
+static char s_conn_err[160] = "";
+
+const char *net_last_connect_error(void)
+{
+    return s_conn_err;
+}
 
 int net_init(void)
 {
@@ -85,13 +91,18 @@ uint32_t net_now_ms(void)
 
 int net_tcp_connect(const char *host, int port, int timeout_ms)
 {
+    s_conn_err[0] = '\0';
     char ip[64];
-    if (net_resolve(host, ip, sizeof(ip)) != 0)
+    if (net_resolve(host, ip, sizeof(ip)) != 0) {
+        snprintf(s_conn_err, sizeof(s_conn_err), "DNS resolve failed for %s", host);
         return -1;
+    }
 
     int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0)
+    if (fd < 0) {
+        snprintf(s_conn_err, sizeof(s_conn_err), "%s: socket() failed errno=%d", ip, errno);
         return -1;
+    }
 
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
@@ -105,24 +116,66 @@ int net_tcp_connect(const char *host, int port, int timeout_ms)
 
     int rc = connect(fd, (struct sockaddr *)&addr, sizeof(addr));
     if (rc != 0) {
-        if (errno != EINPROGRESS && errno != EWOULDBLOCK) {
+        int ce = errno;
+        if (ce != EINPROGRESS && ce != EWOULDBLOCK) {
+            snprintf(s_conn_err, sizeof(s_conn_err), "%s:%d connect() failed errno=%d", ip, port, ce);
             close(fd);
             return -1;
         }
-        struct pollfd pfd;
-        pfd.fd = fd;
-        pfd.events = POLLOUT;
-        pfd.revents = 0;
-        int pr = poll(&pfd, 1, timeout_ms);
-        if (pr <= 0) {
-            close(fd);
-            return -1;
-        }
-        int soerr = 0;
-        socklen_t slen = sizeof(soerr);
-        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &slen) != 0 || soerr != 0) {
-            close(fd);
-            return -1;
+        // On the 3DS's lwIP SOC service, poll(POLLOUT) can report a
+        // connecting socket as writable before the handshake has finished,
+        // and getsockopt(SO_ERROR) then still reports -26 (EINPROGRESS)
+        // instead of 0 (RetroArch hits the same thing; see libretro issue
+        // #14381). So treat SO_ERROR as advisory and ask the socket itself
+        // with getpeername() until the connect really completes or the
+        // timeout runs out.
+        uint32_t start = net_now_ms();
+        for (;;) {
+            int32_t elapsed = (int32_t)(net_now_ms() - start);
+            int left = timeout_ms - elapsed;
+            if (left <= 0) {
+                snprintf(s_conn_err, sizeof(s_conn_err), "%s:%d connect timed out after %d ms", ip, port,
+                         timeout_ms);
+                close(fd);
+                return -1;
+            }
+            struct pollfd pfd;
+            pfd.fd = fd;
+            pfd.events = POLLOUT;
+            pfd.revents = 0;
+            int pr = poll(&pfd, 1, left > 100 ? 100 : left);
+            if (pr < 0) {
+                snprintf(s_conn_err, sizeof(s_conn_err), "%s:%d poll() failed errno=%d", ip, port, errno);
+                close(fd);
+                return -1;
+            }
+
+            struct sockaddr_in peer;
+            socklen_t plen = sizeof(peer);
+            if (getpeername(fd, (struct sockaddr *)&peer, &plen) == 0)
+                break;
+
+            int soerr = 0;
+            socklen_t slen = sizeof(soerr);
+            int gsr = getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &slen);
+            // -26 is the SOC service's negated EINPROGRESS code; EINPROGRESS
+            // covers stacks that return a plain errno. Anything else non-zero
+            // is a real connect failure.
+            if (gsr == 0 && soerr != 0 && soerr != -26 && soerr != EINPROGRESS) {
+                snprintf(s_conn_err, sizeof(s_conn_err), "%s:%d connect error=%d (revents=0x%x)", ip, port,
+                         soerr, (unsigned)pfd.revents);
+                close(fd);
+                return -1;
+            }
+            if (gsr == 0 && (pfd.revents & (POLLERR | POLLHUP)) && soerr == 0) {
+                snprintf(s_conn_err, sizeof(s_conn_err), "%s:%d connect failed (revents=0x%x)", ip, port,
+                         (unsigned)pfd.revents);
+                close(fd);
+                return -1;
+            }
+            // Still in progress: give the Wi-Fi stack a tick before asking
+            // again (poll may keep returning POLLOUT immediately).
+            svcSleepThread(10000000LL); // 10 ms
         }
     }
 

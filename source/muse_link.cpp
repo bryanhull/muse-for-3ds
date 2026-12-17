@@ -32,6 +32,7 @@ extern "C" {
 #include "net.h"
 #include "platform.h"
 #include "tls.h"
+#include "version.h"
 #include "ws.h"
 }
 
@@ -196,22 +197,30 @@ extern "C" int muse_cookie_valid(const char *cookie)
 }
 
 // Trim whitespace and accept "hatch_sess=..." or "hatch_sess=...; other=..."
-static void sanitize_cookie(const char *in, char *out, size_t cap)
+// Returns 0 when the token does not fit in out (never silently truncates).
+static int sanitize_cookie(const char *in, char *out, size_t cap)
 {
+    if (!out || cap == 0)
+        return 0;
     out[0] = '\0';
     if (!in)
-        return;
+        return 0;
     while (*in == ' ' || *in == '\t' || *in == '\r' || *in == '\n')
         in++;
     if (strncmp(in, "hatch_sess=", 11) == 0)
         in += 11;
     size_t n = 0;
     while (in[n] && in[n] != ';' && in[n] != '\r' && in[n] != '\n' && in[n] != ' ' &&
-           in[n] != '\t' && n + 1 < cap) {
+           in[n] != '\t') {
+        if (n + 1 >= cap) {
+            out[0] = '\0';
+            return 0;
+        }
         out[n] = in[n];
         n++;
     }
     out[n] = '\0';
+    return 1;
 }
 
 extern "C" int muse_cookie_load(char *out, size_t cap)
@@ -219,19 +228,29 @@ extern "C" int muse_cookie_load(char *out, size_t cap)
     FILE *f = fopen(COOKIE_PATH, "rb");
     if (!f)
         return 0;
-    char raw[MUSE_COOKIE_MAX];
+    // Room for surrounding whitespace / "hatch_sess=" so trimming happens
+    // before the token length limit is applied. Anything larger is rejected
+    // instead of being silently truncated into a seemingly valid credential.
+    char raw[MUSE_COOKIE_MAX + 256];
     size_t n = fread(raw, 1, sizeof(raw) - 1, f);
+    int bad = ferror(f) != 0;
+    if (!bad && !feof(f)) {
+        if (fgetc(f) != EOF || ferror(f))
+            bad = 1;
+    }
     fclose(f);
+    if (bad)
+        return 0;
     raw[n] = '\0';
-    sanitize_cookie(raw, out, cap);
+    if (!sanitize_cookie(raw, out, cap))
+        return 0;
     return muse_cookie_valid(out) ? 1 : 0;
 }
 
 extern "C" int muse_cookie_save(const char *cookie)
 {
     char clean[MUSE_COOKIE_MAX];
-    sanitize_cookie(cookie, clean, sizeof(clean));
-    if (!muse_cookie_valid(clean))
+    if (!sanitize_cookie(cookie, clean, sizeof(clean)) || !muse_cookie_valid(clean))
         return -1;
     FILE *f = fopen(COOKIE_PATH, "wb");
     if (!f)
@@ -272,8 +291,7 @@ static void load_node_id(Link *l)
 extern "C" int muse_web_signin(const char *cookie_in, char *err, size_t err_cap)
 {
     char cookie[MUSE_COOKIE_MAX];
-    sanitize_cookie(cookie_in, cookie, sizeof(cookie));
-    if (!muse_cookie_valid(cookie)) {
+    if (!sanitize_cookie(cookie_in, cookie, sizeof(cookie)) || !muse_cookie_valid(cookie)) {
         snprintf(err, err_cap, "cookie has a bad shape");
         return -2;
     }
@@ -286,7 +304,7 @@ extern "C" int muse_web_signin(const char *cookie_in, char *err, size_t err_cap)
         http_response_t resp;
         int rc = https_request("muse.ai", "GET", "/api/session", hdrs, NULL, 0, &resp);
         if (rc != 0) {
-            snprintf(err, err_cap, "muse.ai unreachable (%d)", rc);
+            snprintf(err, err_cap, "muse.ai unreachable (%d: %.120s)", rc, http_last_error());
             return -2;
         }
         if (resp.status == 401 || resp.status == 403) {
@@ -344,7 +362,7 @@ extern "C" int muse_web_signin(const char *cookie_in, char *err, size_t err_cap)
         int rc = https_request("muse.ai", "POST", "/api/hatch/token", hdrs, json, strlen(json), &resp);
         cJSON_free(json);
         if (rc != 0) {
-            snprintf(err, err_cap, "muse.ai unreachable (%d)", rc);
+            snprintf(err, err_cap, "muse.ai unreachable (%d: %.120s)", rc, http_last_error());
             return -2;
         }
         if (resp.status == 401 || resp.status == 403) {
@@ -381,6 +399,75 @@ extern "C" int muse_web_signin(const char *cookie_in, char *err, size_t err_cap)
     cb_log("web chain ok: vm %.36s, token %u chars, notary %u chars", g_link->vm_id,
            (unsigned)strlen(g_link->token), (unsigned)strlen(g_link->notary));
     return 0;
+}
+
+// Ask muse.ai to start the user's VM. This is the web client's
+// POST /api/hatch/vm/wake (cookie auth, body {"vm_id","retry_count"}); the
+// route is CSRF-guarded by the browser Sec-Fetch-* fetch headers and answers
+// 200 {"status":"wake_requested"} even when the VM is already up.
+extern "C" int muse_wake_vm(int retry_count, char *err, size_t err_cap)
+{
+    if (err && err_cap)
+        err[0] = '\0';
+    if (!g_link)
+        g_link = new Link();
+    Link *l = g_link;
+    if (!l->vm_id[0] || !l->cookie[0]) {
+        snprintf(err, err_cap, "no session to wake");
+        return -1;
+    }
+
+    char cookie_hdr[MUSE_COOKIE_MAX + 64];
+    snprintf(cookie_hdr, sizeof(cookie_hdr), "Cookie: hatch_sess=%s", l->cookie);
+    cJSON *body = cJSON_CreateObject();
+    cJSON_AddStringToObject(body, "vm_id", l->vm_id);
+    cJSON_AddNumberToObject(body, "retry_count", retry_count);
+    char *json = cJSON_PrintUnformatted(body);
+    cJSON_Delete(body);
+    if (!json) {
+        snprintf(err, err_cap, "out of memory");
+        return -2;
+    }
+    const char *hdrs[] = {
+        cookie_hdr,
+        "Accept: */*",
+        "Origin: https://muse.ai",
+        "Referer: https://muse.ai/",
+        "Sec-Fetch-Site: same-origin",
+        "Sec-Fetch-Mode: cors",
+        "Sec-Fetch-Dest: empty",
+        "Content-Type: application/json",
+        NULL,
+    };
+    http_response_t resp;
+    int rc = https_request("muse.ai", "POST", "/api/hatch/vm/wake", hdrs, json,
+                           strlen(json), &resp);
+    cJSON_free(json);
+    if (rc != 0) {
+        snprintf(err, err_cap, "wake unreachable (%d: %.100s)", rc, http_last_error());
+        return -2;
+    }
+    int st = resp.status;
+    char snip[80] = "";
+    if (resp.body && resp.body_len) {
+        size_t n = resp.body_len < sizeof(snip) - 1 ? resp.body_len : sizeof(snip) - 1;
+        memcpy(snip, resp.body, n);
+        snip[n] = '\0';
+        for (char *p = snip; *p; p++)
+            if (*p == '\n' || *p == '\r' || *p == '\t')
+                *p = ' ';
+    }
+    http_response_free(&resp);
+    if (st == 200) {
+        cb_log("vm wake accepted (retry %d): %.70s", retry_count, snip);
+        return 0;
+    }
+    if (st == 401 || st == 403) {
+        snprintf(err, err_cap, "wake refused (HTTP %d)", st);
+        return -1;
+    }
+    snprintf(err, err_cap, "wake HTTP %d %.50s", st, snip);
+    return -2;
 }
 
 // ---------------------------------------------------------------------------
@@ -599,7 +686,8 @@ static void handle_invoke(Link *l, const cJSON *root)
         char payload[256];
         snprintf(payload, sizeof(payload),
                  "{\"overall\":\"ok\",\"levels\":{},\"critical\":[],\"warnings\":[],"
-                 "\"metrics\":{\"platform\":\"nintendo-3ds\",\"firmware\":\"muse3ds 0.1.0\"}}");
+                 "\"metrics\":{\"platform\":\"nintendo-3ds\",\"firmware\":\"muse3ds "
+                 MUSE_APP_VERSION "\"}}");
         ctrl_send_result(l, id, true, payload, NULL);
     } else {
         char msg[160];
@@ -1368,7 +1456,7 @@ static char *build_register_json(Link *l, const char *req_id)
     cJSON_AddStringToObject(p, "node_id", l->node_id);
     cJSON_AddStringToObject(p, "display_name", l->display_name);
     cJSON_AddStringToObject(p, "platform", "nintendo-3ds");
-    cJSON_AddStringToObject(p, "version", "0.1.0");
+    cJSON_AddStringToObject(p, "version", MUSE_APP_VERSION);
     cJSON_AddStringToObject(p, "device_family", "link");
     cJSON_AddStringToObject(p, "model_id", "muse-3ds");
     cJSON_AddBoolToObject(p, "is_wakeup_supported", false);
@@ -1395,7 +1483,8 @@ static int build_upgrade_path(Link *l, char *out, size_t cap)
         return -1;
     make_uuid(req_id, sizeof(req_id));
     int n = snprintf(out, cap,
-                     NOISE_PATH "?vm_id=%s&auth_token=%s&notary_token=%s&app_id=" WEB_APP_ID "&request_id=%s",
+                     NOISE_PATH "?vm_id=%s&auth_token=%s&notary_token=%s&app_id=" WEB_APP_ID
+                                "&app_version=2&request_id=%s",
                      e_vm, e_tok, e_not, req_id);
     return (n > 0 && (size_t)n < cap) ? 0 : -1;
 }
@@ -1462,12 +1551,16 @@ extern "C" int muse_connect(char *err, size_t err_cap)
     int wrc = ws_connect(&l->ws, &l->tls, GATEWAY_HOST, path, NULL, 15000);
     free(path);
     if (wrc != 0) {
+        // 502/503/504: the gateway could not reach the VM (suspended). Tell
+        // the caller so it can wake the VM and try again.
+        int asleep = (wrc == 502 || wrc == 503 || wrc == 504);
         if (wrc > 0)
-            snprintf(err, err_cap, "gateway refused the upgrade (HTTP %d)", wrc);
+            snprintf(err, err_cap, "gateway refused the upgrade (HTTP %d: %.150s)", wrc,
+                     ws_last_response());
         else
             snprintf(err, err_cap, "websocket upgrade failed");
         muse_disconnect();
-        return -1;
+        return asleep ? MUSE_CONNECT_ASLEEP : -1;
     }
     l->ws_up = true;
 
@@ -1963,6 +2056,10 @@ extern "C" int muse_switch_chat(const char *session_id, const char *title)
     notify_chat_changed(l);
     if (open_subscribe(l, true, MUSE_HISTORY_LIMIT) != 0) {
         cb_log("cannot open /chat/subscribe");
+        // Mark the link failed so the main loop's poll recovery runs instead
+        // of leaving the link without a subscription.
+        set_status(l, MUSE_STATUS_ERROR, "disconnected");
+        muse_disconnect();
         return -1;
     }
     set_status(l, MUSE_STATUS_READY, "online");

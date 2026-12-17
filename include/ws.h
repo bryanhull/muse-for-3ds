@@ -29,6 +29,10 @@ typedef struct {
 int ws_connect(ws_t *ws, tls_t *tls, const char *host, const char *path,
                const char *extra_headers, int timeout_ms);
 
+// One-line summary of the last ws_connect() response head (status line and
+// x-hatch-resolution-status header when present), for error messages.
+const char *ws_last_response(void);
+
 void ws_free(ws_t *ws);
 
 // Send one masked binary frame.
