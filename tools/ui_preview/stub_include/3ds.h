@@ -20,6 +20,7 @@ typedef int64_t s64;
 #define KEY_Y       (1u << 11)
 #define KEY_UP      (1u << 6)
 #define KEY_DOWN    (1u << 7)
+#define KEY_LEFT    (1u << 5)
 #define KEY_RIGHT   (1u << 4)
 #define KEY_CPAD_RIGHT (1u << 28)
 #define KEY_CPAD_LEFT  (1u << 29)

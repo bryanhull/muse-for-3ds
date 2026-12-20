@@ -671,6 +671,34 @@ int main(int argc, char **argv)
     ui_choices(&q);
     render("choices",&st,5200);
     render_rot("choices_cw",&st,5200,1);
+    ui_choices(NULL);
+
+    // 10. settings sheet (ZR): auto-rotate off, auto-rotate on + rotated,
+    // forget-pairing armed, and the sheet over the sign-in menu
+    begin_state(&st, MUSE_STATUS_READY, "online", 1, 0, 1);
+    snprintf(st.last_log, sizeof(st.last_log), "link.register ok");
+    ui_history_push(0, "Hey Muse!");
+    ui_history_push(1, "Hi! How can I help?");
+    ui_settings_open();
+    render("settings", &st, 5300);
+    render_rot("settings_cw", &st, 5300, 1);
+    render_rot("settings_ccw", &st, 5300, 2);
+    st.autorotate = 1;
+    render("settings_on", &st, 5400);
+    ui_set_rotation(1); // orientation row shows "Clockwise" in the held view
+    render("settings_on_cw", &st, 5400);
+    ui_set_rotation(0);
+    st.autorotate = 0;
+    ui_settings_input(KEY_DOWN, 0, 5500);
+    ui_settings_input(KEY_DOWN, 0, 5500);
+    ui_settings_input(KEY_A, 0, 5500); // arms the forget confirmation
+    render("settings_confirm", &st, 5600);
+    ui_settings_close();
+    begin_state(&st, MUSE_STATUS_IDLE, "starting...", 0, 1, 0);
+    ui_settings_open();
+    render("settings_signin", &st, 5700);
+    render_rot("settings_signin_cw", &st, 5700, 1);
+    ui_settings_close();
     ui_shutdown();
     return 0;
 }
