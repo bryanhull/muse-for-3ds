@@ -127,4 +127,30 @@ int ui_chat_picker_input(unsigned keys_down, unsigned keys_held, unsigned now_ms
 // 1 when a chat was chosen (A or tapping a row); fills *out and clears it.
 int ui_chat_picker_take(ui_chat_item_t *out);
 
+// --- settings sheet ---------------------------------------------------------
+// Bottom-screen settings sheet opened with ZR. The UI only reports intent via
+// ui_settings_take(); main.c applies the side effects (motion sensor, SD
+// persistence, forgetting the account). Row values are read live from the
+// ui_state_t passed to ui_draw() and the current rotation, never cached.
+void ui_settings_open(void);
+void ui_settings_close(void);
+int ui_settings_is_open(void);
+// Keys while the sheet is open: up/down navigate (hold repeats), A activates
+// the selected row, left/right cycle the orientation row, B disarms the forget
+// confirmation or closes the sheet. Returns 1 if the key was consumed.
+int ui_settings_input(unsigned keys_down, unsigned keys_held, unsigned now_ms);
+
+enum { UI_SET_EV_AUTOROTATE = 0, UI_SET_EV_ROTATION, UI_SET_EV_FORGET };
+typedef struct {
+    int type;
+    int value; // AUTOROTATE: 0/1; ROTATION: target orientation 0..2
+} ui_settings_event_t;
+
+// 1 once per pending event (cleared by the call); drain in a loop.
+int ui_settings_take(ui_settings_event_t *out);
+
+// Persist the current orientation to sdmc:/muse/rotation.txt (ui.c owns the
+// file; main.c calls this after ui_set_rotation() from the settings sheet).
+void ui_save_rotation(void);
+
 #endif

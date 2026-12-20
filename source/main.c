@@ -323,23 +323,29 @@ static void set_autorotate(int on, unsigned now_ms)
     }
 }
 
+// Manual orientation change (SELECT cycles it, the settings sheet picks it):
+// a manual rotation turns auto-rotate off, like switching rotation lock on.
+static void apply_manual_rotation(int rot, unsigned now_ms)
+{
+    if (g_autorotate) {
+        g_autorotate = 0;
+        g_ui.autorotate = 0;
+        save_autorotate();
+        motion_shutdown();
+        filelog("auto-rotate off (manual)");
+        ui_toast("Auto-rotate off", now_ms);
+    }
+    ui_set_rotation(rot);
+    ui_save_rotation();
+}
+
 static void rotation_step(u32 down)
 {
     unsigned now = net_now_ms();
     if (down & KEY_ZL)
         set_autorotate(!g_autorotate, now);
-    if (down & KEY_SELECT) {
-        // Manual rotation overrides auto-rotate (like turning rotation lock on).
-        if (g_autorotate) {
-            g_autorotate = 0;
-            g_ui.autorotate = 0;
-            save_autorotate();
-            motion_shutdown();
-            filelog("auto-rotate off (manual SELECT)");
-            ui_toast("Auto-rotate off", now);
-        }
-        ui_cycle_rotation();
-    }
+    if (down & KEY_SELECT)
+        apply_manual_rotation((ui_get_rotation() + 1) % 3, now);
     if (g_autorotate) {
         int nr = motion_poll(now, ui_get_rotation());
         if (nr >= 0) {
@@ -347,6 +353,30 @@ static void rotation_step(u32 down)
             filelog("auto-rotate -> %d", nr);
         }
     }
+}
+
+// Pump the link outside the chat branch (settings sheet open): poll the
+// socket, remember the active chat for reconnect and refresh the avatar
+// every 10 minutes. Returns -1 when the link dropped; the caller decides
+// whether to toast and reconnect.
+static unsigned g_avatar_fetch_ms = 0;
+
+static int link_housekeeping(unsigned now)
+{
+    if (muse_poll(3) < 0)
+        return -1;
+    if (muse_can_send()) {
+        retry_count = 0;
+        resume_side = muse_active_is_side();
+        snprintf(resume_id, sizeof(resume_id), "%s", muse_active_chat_id());
+        snprintf(resume_title, sizeof(resume_title), "%s", muse_active_chat_title());
+    }
+    // Pick up an avatar changed on the phone while we stayed connected.
+    if (g_ui.connected && (int32_t)(now - g_avatar_fetch_ms) >= 10 * 60 * 1000) {
+        g_avatar_fetch_ms = now;
+        muse_fetch_avatar();
+    }
+    return 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -450,8 +480,6 @@ static void reconnect_later(void)
     snprintf(g_ui.error,sizeof(g_ui.error), retry_count >= 4 ?
         "Offline. X retries." : "Offline. Retrying... X retries now.");
 }
-
-static unsigned g_avatar_fetch_ms = 0;
 
 static void wake_failed(const char *msg)
 {
@@ -678,6 +706,7 @@ int main(int argc, char **argv)
         if (sleeping || wake_pending) {
             sleeping = wake_pending = 0;
             setup_stop(&g_ui.setup);
+            ui_settings_close();
             speech_stop();
             if (g_ui.connected || connecting || g_waking) {
                 connecting = 0;
@@ -688,7 +717,7 @@ int main(int argc, char **argv)
             continue;
         }
         speech_pump();
-        if (down & KEY_Y) { forget_account(); ui_draw(&g_ui,net_now_ms()); continue; }
+        if ((down & KEY_Y) && !ui_settings_is_open()) { forget_account(); ui_draw(&g_ui,net_now_ms()); continue; }
         battery_poll(net_now_ms(), 0);
         if (connecting) {
             try_connect();
@@ -731,6 +760,45 @@ int main(int argc, char **argv)
         // auto-rotate. Holding the console sideways puts L/R under the thumbs
         // for push-to-talk.
         rotation_step(down);
+
+        // Settings sheet (ZR): device-local options, available in every steady
+        // state (sign-in, offline, connected). While it is open the link keeps
+        // pumping so the chat does not time out behind the sheet.
+        if ((down & KEY_ZR) && !g_ptt_recording && !g_ptt_latched) {
+            if (ui_settings_is_open()) {
+                ui_settings_close();
+            } else {
+                ui_chat_picker_close();
+                ui_settings_open();
+                filelog("ui: settings open");
+            }
+        }
+        if (ui_settings_is_open()) {
+            unsigned s_now = net_now_ms();
+            ui_settings_input(down, held, s_now);
+            ui_settings_event_t ev;
+            while (ui_settings_take(&ev)) {
+                switch (ev.type) {
+                case UI_SET_EV_AUTOROTATE:
+                    set_autorotate(ev.value, s_now);
+                    filelog("settings: auto-rotate %d", ev.value);
+                    break;
+                case UI_SET_EV_ROTATION:
+                    apply_manual_rotation(ev.value, s_now);
+                    filelog("settings: rotation %d", ev.value);
+                    break;
+                case UI_SET_EV_FORGET:
+                    filelog("settings: forget pairing");
+                    ui_settings_close();
+                    forget_account();
+                    break;
+                }
+            }
+            if (g_ui.connected && link_housekeeping(s_now) < 0)
+                reconnect_later();
+            ui_draw(&g_ui, net_now_ms());
+            continue;
+        }
         if (g_ui.signin_active) {
             setup_input(down,net_now_ms());
             ui_draw(&g_ui,net_now_ms());
@@ -888,21 +956,10 @@ int main(int argc, char **argv)
                 g_ptt_latched = 0;
 
             int waiting = muse_busy();
-            if (muse_poll(3) < 0) {
+            if (link_housekeeping(now) < 0) {
                 if (waiting) ui_toast("Check delivery before retry",now);
                 reconnect_later();
                 continue;
-            }
-            if (muse_can_send()) {
-                retry_count = 0;
-                resume_side = muse_active_is_side();
-                snprintf(resume_id,sizeof(resume_id),"%s",muse_active_chat_id());
-                snprintf(resume_title,sizeof(resume_title),"%s",muse_active_chat_title());
-            }
-            // Pick up an avatar changed on the phone while we stayed connected.
-            if (g_ui.connected && (int32_t)(now - g_avatar_fetch_ms) >= 10 * 60 * 1000) {
-                g_avatar_fetch_ms = now;
-                muse_fetch_avatar();
             }
             if ((down & KEY_B || tap_chats) && !sheet && !g_ptt_recording && !g_ptt_latched) {
                 ui_chat_picker_open();

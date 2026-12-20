@@ -20,6 +20,8 @@ All shots are rendered from `source/ui.c` itself at the 3DS's native
 | ![Sign-in instructions](docs/screenshots/signin.png) | ![Home screen with Jolly](docs/screenshots/home.png) | ![Chat with a streaming reply](docs/screenshots/chat.png) |
 | **Push-to-talk** — hold `L`/`R` to record a voice note | **Sideways mode** — hold the console sideways, `L`/`R` under your thumbs | **Auto-rotate** — `ZL` lets the screens follow how you hold it |
 | ![Recording a voice note](docs/screenshots/recording.png) | ![Sideways mode while recording](docs/screenshots/sideways.png) | ![Auto-rotate toggled on](docs/screenshots/autorotate.png) |
+| **Settings** — `ZR` opens the sheet: auto-rotate, orientation, forget pairing | **Forget pairing** — asks for a second `A` before wiping | |
+| ![Settings sheet](docs/screenshots/settings.png) | ![Forget pairing confirmation](docs/screenshots/settings_confirm.png) | |
 
 ## Build
 
@@ -213,7 +215,8 @@ clockwise (top screen on the right) or 90° counter-clockwise (top screen on
 the left). A snackbar confirms the toggle ("Auto-rotate on • ZL toggles" /
 "Auto-rotate off"), the home hint swaps "SELECT rotates" for "Auto-rotate",
 and the setting is saved in `sdmc:/muse/autorotate.txt` (restored on launch;
-off by default).
+off by default). The same toggle is the first row of the `ZR` settings sheet
+(see [Settings](#settings-zr)).
 
 - The 3DS has a 3-axis gyroscope **and** a 3-axis accelerometer. Steady
   orientation comes from the accelerometer (`hidAccelRead`, gravity vector in
@@ -287,6 +290,34 @@ client can browse them and chat in any of them:
   Replies stream into whichever chat is on screen; switching chats cancels an
   in-flight turn and closes the old subscription cleanly.
 
+### Settings (ZR)
+
+`ZR` opens a full-bottom settings sheet from any steady state — sign-in,
+offline or connected. It is a modal sheet like the chat picker: chat actions
+are suspended while it is open, `B` or `ZR` closes it, and the link keeps
+pumping in the background so the chat stays connected. The top screen keeps
+showing the chat / home / sign-in state. Rows:
+
+| Row | Control | Behaviour |
+|---|---|---|
+| **Auto-rotate** | toggle switch | Same as `ZL`: enables/disables the accelerometer-driven rotation. Saved immediately to `sdmc:/muse/autorotate.txt` |
+| **Screen orientation** | `A` or `LEFT`/`RIGHT` cycles | Upright → Clockwise → Counter-clockwise → Upright, same as `SELECT`. Changing it turns auto-rotate off. Saved to `sdmc:/muse/rotation.txt` |
+| **Forget pairing** | `A` twice | First `A` arms a 4-second confirmation ("Press A again to confirm", footer switches to "A confirms • B cancels"); `B`, closing the sheet, sleep or the timeout disarms it; a second `A` erases the saved sign-in and returns to sign-in. Dimmed ("Not signed in") when there are no credentials |
+
+- Navigate with the D-pad / Circle Pad / C-Stick up-down (hold repeats);
+  selection clamps at the top and bottom. Touch: tap a row to activate it;
+  drags don't misfire.
+- `ZL` and `SELECT` still work while the sheet is open, and the switch /
+  orientation row always reflect the live state.
+- `Y` (the immediate forget shortcut) is ignored while the sheet is open so
+  the confirmed row is the only forget path there. `START` still quits.
+- Settings take effect instantly and are written through on every change;
+  closing the sheet never reverts anything. Both files are 2-byte values read
+  back at startup with the same tolerant defaults as before (off / upright).
+- On the host, `tests/render.c` covers navigation, hold-repeat, the event
+  queue, the two-step/timeout/wrap-safe confirmation, the disabled row, touch
+  mapping in all three orientations and the GPU object budget.
+
 ## Controls
 
 - `A` — type a message (software keyboard) / open the selected setup method when signed out
@@ -296,9 +327,10 @@ client can browse them and chat in any of them:
   or drags to scroll
 - `L` / `R` — hold to record a voice note, release to send it
 - `X` — reconnect (also retries waking a sleeping Muse VM immediately)
-- `Y` — forget local account data and sign in again
+- `Y` — forget local account data and sign in again immediately (ignored while the settings sheet is open; use its confirmed Forget pairing row there)
 - `SELECT` — rotate both screens 90 degrees (upright / clockwise / counter-clockwise); turns auto-rotate off if it was on
 - `ZL` — toggle auto-rotate (screens follow how the console is held, via the motion sensor)
+- `ZR` — open/close the settings sheet (auto-rotate toggle, screen orientation, forget pairing); in the sheet: up/down navigates, `A` changes/toggles, `LEFT`/`RIGHT` cycles orientation, `B` cancels a confirmation or closes
 - `D-pad` / `C-pad` / `C-stick` up-down — scroll the chat (hold to repeat); `RIGHT` — jump to newest
 - Touch screen — tap the input pill ("A Message") to open the keyboard and type; tap the "B chats" chip to open the chat picker; hold the "L/R talk" chip to record a voice note and release to send it; drag the conversation to scroll back; tap the "Newest ▼" chip to jump to the latest message; in the picker, tap a chat to open it or drag to scroll
 - `START` — exit

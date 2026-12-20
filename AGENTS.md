@@ -110,7 +110,8 @@ bash tools/ui_preview/build.sh picker tools/ui_preview/out
   screen above the bottom screen at 2x nearest-neighbour. Rotated scenarios
   also produce `<name>_held.png` (the screens as the player sees them sideways).
 - Scenarios in `preview.c`: `signin`, `home`, `thinking`, `chat`, `recording`,
-  `voice`, `offline`, `autorotate`, `side_chat`, `picker`, `new_side`, plus
+  `voice`, `offline`, `autorotate`, `side_chat`, `picker`, `new_side`,
+  `settings`, `settings_on`, `settings_confirm`, `settings_signin`, plus
   `_cw`/`_ccw` rotated variants for most. If a raw 256x256 RGBA file named
   `tools/ui_preview/avatar_rgba.bin` exists beside the binary, extra
   `home_avatar*` and `chat_avatar*` frames are rendered; that file is ignored.
@@ -363,14 +364,21 @@ Controls (must stay in sync with `README.md`):
 | `Y` | Forget local account data and return to sign-in |
 | `SELECT` | Cycle manual rotation (upright -> CW -> CCW); turns auto-rotate off first if on |
 | `ZL` | Toggle accelerometer auto-rotate |
+| `ZR` | Open/close the settings sheet (auto-rotate, orientation, forget pairing); in the sheet, up/down navigates, `A`/`LEFT`/`RIGHT` change, `B` cancels a confirmation or closes; `Y` is suppressed while open |
 | D-pad / Circle Pad / C-stick up-down | Scroll chat or picker, with hold-to-repeat; right jumps to newest |
-| Touch | Tap input pill to compose; drag chat/picker to scroll; tap "Newest" chip; tap picker row |
+| Touch | Tap input pill to compose; drag chat/picker to scroll; tap "Newest" chip; tap picker/settings row |
 | `START` | Exit |
 
 Rotation and motion specifics:
 
-- `ui_cycle_rotation()` advances `0 -> 1 -> 2 -> 0` and writes
-  `sdmc:/muse/rotation.txt`; `ui_set_rotation()` does not persist.
+- `ui_cycle_rotation()` advances `0 -> 1 -> 2 -> 0` and persists via
+  `ui_save_rotation()` to `sdmc:/muse/rotation.txt`; `ui_set_rotation()` does
+  not persist. `main.c`'s `apply_manual_rotation()` is shared by `SELECT` and
+  the settings sheet's orientation row.
+- The settings sheet (`ui_settings_open/close/input/take`) reports intent as
+  `UI_SET_EV_AUTOROTATE` / `UI_SET_EV_ROTATION` / `UI_SET_EV_FORGET` events;
+  `main.c` applies the side effects (`set_autorotate`, `apply_manual_rotation`,
+  `forget_account`). Row values are read live from `ui_state_t` and `s_rot`.
 - Auto-rotate writes `sdmc:/muse/autorotate.txt` (`0`/`1`). `motion_poll()`
   uses the accelerometer gravity vector (about 512 counts per g): upright
   `(0,-g,0)`, console turned clockwise `(+g,0,0)` -> rotation 1, turned
@@ -391,7 +399,7 @@ On hardware, `sdmc:/` is the SD card root; on Azahar it is
 | `cookie.txt` | User | Raw `hatch_sess` value, no `hatch_sess=` prefix or `;` suffix. Delete to force sign-in. |
 | `node_id.txt` | `muse_link.cpp` | Persistent gadget node UUID (generated if absent/invalid). |
 | `app.log` | `main.c` | Diagnostics, truncated on every launch. Keep transcripts and credentials out of logs and treat as private. |
-| `rotation.txt` | `ui_cycle_rotation` | Manual rotation `0`, `1` or `2`, restored by `ui_init`. |
+| `rotation.txt` | `ui_cycle_rotation` / `ui_save_rotation` | Manual rotation `0`, `1` or `2` (`SELECT` or the settings sheet), restored by `ui_init`. |
 | `autorotate.txt` | `main.c` | Auto-rotate toggle `0` or `1`, restored at startup. |
 | `avatar.jpg` | `avatar.c` | Last fetched avatar JPEG (max 512 KiB). |
 | `avatar.txt` | `avatar.c` | `<vm_id> <updated_ms>` metadata for the cached avatar. |

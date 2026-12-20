@@ -203,6 +203,37 @@ static float s_pick_touch_x; // last touch position (release reports 0,0)
 static float s_pick_touch_y;
 static float s_pick_touch_scroll0;
 
+// ---------------------------------------------------------------------------
+// settings sheet
+// ---------------------------------------------------------------------------
+
+#define SET_HEADER_H 34.0f
+#define SET_FOOTER_H 20.0f
+#define SET_ROW_H 40.0f
+#define SET_ROW_GAP 4.0f
+#define SET_PITCH (SET_ROW_H + SET_ROW_GAP)
+#define SET_PADX 10.0f
+#define SET_TOP_PAD 2.0f
+#define SET_ROWS 3
+#define SET_CONFIRM_MS 4000u  // forget-pairing confirmation window
+#define SET_EV_QUEUE 4
+
+static int s_settings_open;
+static int s_set_sel;
+static float s_set_scroll;
+static int s_set_repeat_dir;
+static unsigned s_set_repeat_at;
+static int s_set_confirm;
+static unsigned s_set_confirm_until;
+static int s_set_touch_on;
+static int s_set_touch_moved;
+static float s_set_touch_y0;
+static float s_set_touch_x; // last touch position (release reports 0,0)
+static float s_set_touch_y;
+static float s_set_touch_scroll0;
+static ui_settings_event_t s_set_ev[SET_EV_QUEUE];
+static int s_set_ev_n;
+
 // Touch state for the chat area, the "Newest" chip and the input pill.
 static int s_touch_on;      // touch started on the chat (drag scroll)
 static int s_touch_chip;    // touch started on the "Newest" chip (tap)
@@ -217,6 +248,9 @@ static int s_chats_tap;         // pending chats-chip tap for ui_take_chats_tap(
 static int s_touch_talk;        // finger is held on the "L/R talk" chip (push-to-talk)
 static int s_ui_connected;      // ui_state_t.connected mirrored for hit testing
 static int s_ui_recording;      // ui_state_t.recording mirrored for hit testing
+static int s_ui_autorotate;     // ui_state_t.autorotate mirrored for settings rows
+static int s_ui_have_cookie;    // ui_state_t.have_cookie mirrored for settings rows
+static unsigned s_ui_now;       // latest now_ms given to ui_draw (touch confirm)
 
 static float picker_list_y(void)
 {
@@ -1121,15 +1155,20 @@ int ui_get_rotation(void)
     return s_rot;
 }
 
-void ui_cycle_rotation(void)
+void ui_save_rotation(void)
 {
-    // upright -> 90 deg clockwise -> 90 deg counter-clockwise -> upright
-    ui_set_rotation(s_rot + 1);
     FILE *f = fopen(ROT_FILE, "w");
     if (f) {
         fprintf(f, "%d\n", s_rot);
         fclose(f);
     }
+}
+
+void ui_cycle_rotation(void)
+{
+    // upright -> 90 deg clockwise -> 90 deg counter-clockwise -> upright
+    ui_set_rotation(s_rot + 1);
+    ui_save_rotation();
 }
 
 void ui_toast(const char *text, unsigned now_ms)
@@ -2320,11 +2359,227 @@ static void draw_chat_picker(void)
     }
 }
 
+// ---------------------------------------------------------------------------
+// settings sheet
+// ---------------------------------------------------------------------------
+
+static float settings_list_y(void)
+{
+    return SET_HEADER_H + SET_TOP_PAD;
+}
+
+static float settings_view_h(void)
+{
+    return bot_h() - SET_FOOTER_H - settings_list_y();
+}
+
+static float settings_max_scroll(void)
+{
+    float content = (float)SET_ROWS * SET_PITCH;
+    float view = settings_view_h();
+    float ms = content - view + 2.0f;
+    return ms > 0.0f ? ms : 0.0f;
+}
+
+static void settings_ensure_visible(void)
+{
+    if (s_set_sel < 0)
+        s_set_sel = 0;
+    if (s_set_sel >= SET_ROWS)
+        s_set_sel = SET_ROWS - 1;
+    float row_top = (float)s_set_sel * SET_PITCH;
+    float row_bot = row_top + SET_ROW_H;
+    float view = settings_view_h();
+    if (row_top - s_set_scroll < 0.0f)
+        s_set_scroll = row_top;
+    if (row_bot - s_set_scroll > view - 2.0f)
+        s_set_scroll = row_bot - view + 2.0f;
+    float ms = settings_max_scroll();
+    if (s_set_scroll < 0.0f)
+        s_set_scroll = 0.0f;
+    if (s_set_scroll > ms)
+        s_set_scroll = ms;
+}
+
+// Forget-pairing confirmation: 1 while armed and inside the window. Disarms a
+// stale confirmation using a wrap-safe deadline comparison.
+static int settings_armed(unsigned now_ms)
+{
+    if (s_set_confirm && (int32_t)(now_ms - s_set_confirm_until) >= 0)
+        s_set_confirm = 0;
+    return s_set_confirm;
+}
+
+static int settings_forget_enabled(void)
+{
+    return s_ui_have_cookie || s_ui_connected;
+}
+
+static void settings_emit(int type, int value)
+{
+    if (s_set_ev_n >= SET_EV_QUEUE) {
+        // Drop the oldest event; unreachable in practice (one per frame).
+        for (int i = 1; i < s_set_ev_n; i++)
+            s_set_ev[i - 1] = s_set_ev[i];
+        s_set_ev_n--;
+    }
+    s_set_ev[s_set_ev_n].type = type;
+    s_set_ev[s_set_ev_n].value = value;
+    s_set_ev_n++;
+}
+
+static void settings_activate(int row, unsigned now_ms)
+{
+    if (row == 0) {
+        settings_emit(UI_SET_EV_AUTOROTATE, s_ui_autorotate ? 0 : 1);
+    } else if (row == 1) {
+        settings_emit(UI_SET_EV_ROTATION, (s_rot + 1) % 3);
+    } else if (row == 2) {
+        if (!settings_forget_enabled())
+            return;
+        if (settings_armed(now_ms)) {
+            s_set_confirm = 0;
+            settings_emit(UI_SET_EV_FORGET, 0);
+            ui_settings_close();
+        } else {
+            s_set_confirm = 1;
+            s_set_confirm_until = now_ms + SET_CONFIRM_MS;
+        }
+    }
+}
+
+// Capsule switch: accent track with the knob on the right when on, grey track
+// with the knob on the left when off.
+static void draw_settings_switch(float x, float y, int on)
+{
+    float w = 36.0f, h = 20.0f, r = 10.0f, kr = 7.5f;
+    rrect(x, y, w, h, r, on ? COL_ACCENT : COL_LINE);
+    circle(on ? x + w - r : x + r, y + h / 2.0f, kr, COL_WHITE);
+}
+
+static void draw_settings_row(int row, float x, float y, float w, int selected,
+                              const ui_state_t *st, unsigned now_ms)
+{
+    float h = SET_ROW_H;
+    if (selected) {
+        soft_shadow(x, y, w, h, 16);
+        rrect(x - 1.5f, y - 1.5f, w + 3.0f, h + 3.0f, 17.5f, COL_ACCENT);
+        rrect(x, y, w, h, 16, COL_SURFACE);
+    } else {
+        rrect(x, y, w, h, 16, COL_LINE);
+        rrect(x + 1.0f, y + 1.0f, w - 2.0f, h - 2.0f, 15, COL_SURFACE);
+    }
+
+    const char *label;
+    const char *sub;
+    char subbuf[96];
+    u32 tcol = COL_TEXT;
+    u32 scol = COL_DIM2;
+    float right_reserve = 0.0f;
+
+    if (row == 0) {
+        label = "Auto-rotate";
+        sub = "Motion sensor";
+        right_reserve = 50.0f; // switch (36) + gap (14)
+    } else if (row == 1) {
+        static const char *rot_names[] = {"Upright", "Clockwise", "Counter-clockwise"};
+        // "->" (U+2192) is in the baked atlas; U+25B6 is listed in
+        // tools/make-font.py EXTRA but missing from the generated header.
+        snprintf(subbuf, sizeof(subbuf), "%s  \xE2\x86\x92", rot_names[s_rot % 3]);
+        label = "Screen orientation";
+        sub = subbuf;
+        scol = COL_ACCENT_DEEP;
+    } else {
+        int enabled = settings_forget_enabled();
+        label = "Forget pairing";
+        tcol = enabled ? COL_ERROR : COL_DIM2;
+        if (!enabled) {
+            sub = "Not signed in";
+        } else if (settings_armed(now_ms)) {
+            sub = "Press A again to confirm";
+            scol = COL_ERROR;
+        } else {
+            sub = "Erases saved sign-in";
+        }
+    }
+
+    float tx = x + 16.0f;
+    float maxw = w - 16.0f - right_reserve - 8.0f;
+    if (maxw < 24.0f)
+        maxw = 24.0f;
+    char fbuf[128];
+    fit_text(F_BODY, label, maxw, fbuf, sizeof(fbuf));
+    text_draw(F_BODY, tx, y + 2.0f, tcol, 1.0f, fbuf);
+    fit_text(F_SMALL, sub, maxw, fbuf, sizeof(fbuf));
+    text_draw(F_SMALL, tx, y + 22.0f, scol, 1.0f, fbuf);
+
+    if (row == 0)
+        draw_settings_switch(x + w - 16.0f - 36.0f, y + (h - 20.0f) / 2.0f, st->autorotate);
+}
+
+// Full-bottom settings sheet drawn over the chat / sign-in while open.
+static void draw_settings(const ui_state_t *st, unsigned now_ms)
+{
+    float W = bot_w(), H = bot_h();
+    float list_y = settings_list_y();
+    float view_h = settings_view_h();
+    s_z = 0.0f;
+    rect(0, 0, W, H, COL_BG_BOT);
+
+    float ms = settings_max_scroll();
+    if (s_set_scroll > ms)
+        s_set_scroll = ms;
+    if (s_set_scroll < 0)
+        s_set_scroll = 0;
+
+    for (int i = 0; i < SET_ROWS; i++) {
+        float ry = list_y + (float)i * SET_PITCH - s_set_scroll;
+        // Only rows that fit fully between the header and footer bars: text is
+        // drawn at a higher z than solid fills on hardware, so a half-clipped
+        // row's text would show through the bars.
+        if (ry < SET_HEADER_H || ry + SET_ROW_H > H - SET_FOOTER_H)
+            continue;
+        draw_settings_row(i, SET_PADX, ry, W - 2.0f * SET_PADX, i == s_set_sel, st, now_ms);
+    }
+
+    // Thin scroll indicator when the rows overflow the viewport (future rows).
+    if (ms > 0.5f) {
+        float content = (float)SET_ROWS * SET_PITCH;
+        float th = view_h * (view_h / content);
+        if (th < 14.0f)
+            th = 14.0f;
+        float ty = list_y + (view_h - th) * (s_set_scroll / ms);
+        rrect(W - 4.5f, ty, 2.5f, th, 1.25f, COL_LINE);
+    }
+
+    // Opaque header/footer bars clip any rows scrolling underneath them.
+    rect(0, 0, W, SET_HEADER_H - 1.0f, COL_BG_BOT);
+    rect(0, SET_HEADER_H - 1.0f, W, 1.0f, COL_LINE);
+    text_draw(F_HEAD, 14.0f, (SET_HEADER_H - font_lh(F_HEAD)) / 2.0f - 1.0f, COL_TEXT, 1.0f, "Settings");
+
+    float fy = H - SET_FOOTER_H;
+    rect(0, fy, W, SET_FOOTER_H, COL_BG_BOT);
+    rect(0, fy, W, 1.0f, COL_LINE);
+    const char *hint = settings_armed(now_ms)
+        ? "A confirms  \xE2\x80\xA2  B cancels"
+        : "A change  \xE2\x80\xA2  B back  \xE2\x80\xA2  ZR closes";
+    if (text_w(F_SMALL, hint) > W - 16.0f)
+        hint = "A change  \xE2\x80\xA2  B back";
+    text_centered(F_SMALL, W / 2, fy + (SET_FOOTER_H - font_lh(F_SMALL)) / 2.0f + 0.5f,
+                  COL_DIM2, 1.0f, hint);
+}
+
 static void draw_bottom(const ui_state_t *st, unsigned now_ms)
 {
     C2D_TargetClear(s_bottom, COL_BG_BOT);
     C2D_SceneBegin(s_bottom);
     apply_view(BOT_W, BOT_H);
+    if (s_settings_open) {
+        // Full-bottom sheet, exclusive like the picker so neither the chat nor
+        // the sign-in menu can bleed through underneath.
+        draw_settings(st, now_ms);
+        return;
+    }
     if (st->signin_active) { draw_setup_menu(&st->setup); return; }
     if (s_picker_open) {
         // Full-bottom sheet: draw only the picker so the chat underneath can't
@@ -2420,6 +2675,9 @@ void ui_draw(const ui_state_t *st, unsigned now_ms)
     s_rec_ms = st->record_ms;
     s_ui_connected = st->connected ? 1 : 0;
     s_ui_recording = st->recording ? 1 : 0;
+    s_ui_autorotate = st->autorotate ? 1 : 0;
+    s_ui_have_cookie = st->have_cookie ? 1 : 0;
+    s_ui_now = now_ms;
 
     C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
     draw_top(st, now_ms);
@@ -2560,6 +2818,64 @@ static void picker_touch(int down, int held, int up, float u, float v)
     }
 }
 
+// Settings sheet touch: tap a row to activate it, drag to scroll (inert until
+// the rows overflow the viewport). Mirrors picker_touch().
+static void settings_touch(int down, int held, int up, float u, float v)
+{
+    float list_y = settings_list_y();
+    float view_h = settings_view_h();
+    if (down) {
+        s_set_touch_on = 0;
+        s_set_touch_moved = 0;
+        s_set_touch_x = u;
+        s_set_touch_y = v;
+        if (v >= list_y && v < list_y + view_h) {
+            s_set_touch_on = 1;
+            s_set_touch_y0 = v;
+            s_set_touch_scroll0 = s_set_scroll;
+        }
+        return;
+    }
+    if (!s_set_touch_on)
+        return;
+    if (held) {
+        s_set_touch_x = u;
+        s_set_touch_y = v;
+        float dy = v - s_set_touch_y0;
+        if (dy > 6.0f || dy < -6.0f)
+            s_set_touch_moved = 1;
+        if (s_set_touch_moved) {
+            float ns = s_set_touch_scroll0 - dy;
+            float ms = settings_max_scroll();
+            if (ns < 0)
+                ns = 0;
+            if (ns > ms)
+                ns = ms;
+            s_set_scroll = ns;
+        }
+    }
+    if (up) {
+        // Release frames report a zeroed touch position on hardware, so judge
+        // the tap from the last held position instead of u/v.
+        float tu = s_set_touch_x, tv = s_set_touch_y;
+        if (!s_set_touch_moved && tu >= SET_PADX && tu <= bot_w() - SET_PADX) {
+            float content_y = (tv - list_y) + s_set_scroll;
+            if (content_y >= 0) {
+                int idx = (int)(content_y / SET_PITCH);
+                float in_row = content_y - idx * SET_PITCH;
+                if (idx >= 0 && idx < SET_ROWS && in_row <= SET_ROW_H) {
+                    if (idx != s_set_sel) {
+                        s_set_sel = idx;
+                        s_set_confirm = 0; // moving selection disarms forget
+                    }
+                    settings_activate(idx, s_ui_now);
+                }
+            }
+        }
+        s_set_touch_on = 0;
+    }
+}
+
 void ui_handle_touch(int down, int held, int up, int px, int py)
 {
     // Physical bottom-screen pixel -> UI canvas coordinates (undo apply_view).
@@ -2575,6 +2891,10 @@ void ui_handle_touch(int down, int held, int up, int px, int py)
         v = (float)py;
     }
 
+    if (s_settings_open) {
+        settings_touch(down, held, up, u, v);
+        return;
+    }
     if (s_picker_open) {
         picker_touch(down, held, up, u, v);
         return;
@@ -2784,6 +3104,120 @@ int ui_chat_picker_input(unsigned keys_down, unsigned keys_held, unsigned now_ms
     }
     if (keys_down & KEY_B) {
         ui_chat_picker_close();
+        return 1;
+    }
+    return consumed;
+}
+
+// --- settings sheet public API ----------------------------------------------
+
+void ui_settings_open(void)
+{
+    s_settings_open = 1;
+    s_set_sel = 0;
+    s_set_scroll = 0;
+    s_set_repeat_dir = 0;
+    s_set_confirm = 0;
+    s_set_touch_on = 0;
+    s_set_touch_moved = 0;
+    s_set_ev_n = 0;
+    // Drop any chat touch state so a finger held on the "L/R talk" chip (or a
+    // pending pill tap) cannot leak into the sheet.
+    s_touch_input = 0;
+    s_touch_on = 0;
+    s_touch_chip = 0;
+    s_touch_chats = 0;
+    s_touch_talk = 0;
+    settings_ensure_visible();
+}
+
+void ui_settings_close(void)
+{
+    s_settings_open = 0;
+    s_set_repeat_dir = 0;
+    s_set_confirm = 0;
+    s_set_touch_on = 0;
+}
+
+int ui_settings_is_open(void)
+{
+    return s_settings_open;
+}
+
+int ui_settings_take(ui_settings_event_t *out)
+{
+    if (s_set_ev_n <= 0)
+        return 0;
+    if (out)
+        *out = s_set_ev[0];
+    for (int i = 1; i < s_set_ev_n; i++)
+        s_set_ev[i - 1] = s_set_ev[i];
+    s_set_ev_n--;
+    return 1;
+}
+
+int ui_settings_input(unsigned keys_down, unsigned keys_held, unsigned now_ms)
+{
+    if (!s_settings_open)
+        return 0;
+    settings_armed(now_ms); // expire a stale forget confirmation
+    int consumed = 0;
+    int dir = 0;
+
+    if (keys_down & SCROLL_UP_KEYS) {
+        dir = -1;
+        s_set_repeat_dir = -1;
+        s_set_repeat_at = now_ms + SCROLL_REPEAT_DELAY;
+        consumed = 1;
+    } else if (keys_down & SCROLL_DOWN_KEYS) {
+        dir = 1;
+        s_set_repeat_dir = 1;
+        s_set_repeat_at = now_ms + SCROLL_REPEAT_DELAY;
+        consumed = 1;
+    } else if (s_set_repeat_dir < 0 && (keys_held & SCROLL_UP_KEYS)) {
+        consumed = 1;
+        if ((int32_t)(now_ms - s_set_repeat_at) >= 0) {
+            dir = -1;
+            s_set_repeat_at = now_ms + SCROLL_REPEAT_RATE;
+        }
+    } else if (s_set_repeat_dir > 0 && (keys_held & SCROLL_DOWN_KEYS)) {
+        consumed = 1;
+        if ((int32_t)(now_ms - s_set_repeat_at) >= 0) {
+            dir = 1;
+            s_set_repeat_at = now_ms + SCROLL_REPEAT_RATE;
+        }
+    } else {
+        s_set_repeat_dir = 0;
+    }
+
+    if (dir != 0) {
+        int ns = s_set_sel + dir;
+        if (ns < 0)
+            ns = 0;
+        if (ns > SET_ROWS - 1)
+            ns = SET_ROWS - 1;
+        if (ns != s_set_sel) {
+            s_set_sel = ns;
+            s_set_confirm = 0; // moving selection disarms forget
+            settings_ensure_visible();
+        }
+    }
+
+    // Left/right on the orientation row cycles it, like A does there.
+    if (keys_down & (KEY_LEFT | KEY_CSTICK_LEFT | KEY_RIGHT | KEY_CSTICK_RIGHT)) {
+        if (s_set_sel == 1)
+            settings_activate(1, now_ms);
+        consumed = 1;
+    }
+    if (keys_down & KEY_A) {
+        settings_activate(s_set_sel, now_ms);
+        return 1;
+    }
+    if (keys_down & KEY_B) {
+        if (s_set_confirm)
+            s_set_confirm = 0;
+        else
+            ui_settings_close();
         return 1;
     }
     return consumed;
