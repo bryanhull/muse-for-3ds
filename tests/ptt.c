@@ -8,6 +8,13 @@
 #define KEY_START (1u<<3)
 #define KEY_SELECT (1u<<2)
 #define KEY_ZL (1u<<14)
+#define KEY_ZR (1u<<15)
+#define ptmuInit() 0
+#define ptmuExit()
+#define R_FAILED(x) ((x) != 0)
+#define R_SUCCEEDED(x) ((x) == 0)
+#define PTMU_GetBatteryLevel(p) (*(p) = 3, 0)
+#define PTMU_GetBatteryChargeState(p) (*(p) = 0, 0)
 #define KEY_TOUCH (1u<<20)
 #define MUSE_PLATFORM_H
 #define mkdir(...) 0
