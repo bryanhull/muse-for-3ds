@@ -39,7 +39,7 @@ def main():
                 extras = [root/"third_party/mbedtls/library"/(x+".c") for x in ("base64","constant_time","sha1","platform_util")] if group=="framing" else []
                 if group in ("render","ptt"): extras.append(root/"third_party/qrcode/src/qrcode.c")
                 build("cc","-std=gnu11","-O2",*include,HERE/(group+".c"),*extras,"-lm","-o",exe)
-            for mode in ([[],["failure"],["normal"],["logout"],["fallback"],["setup"]] if group=="ptt" else [[]]):
+            for mode in ([[],["failure"],["normal"],["logout"],["fallback"],["setup"],["touch"]] if group=="ptt" else [[]]):
                 test = subprocess.run([str(exe),*mode],cwd=d)
                 if test.returncode:
                     failed.append(" ".join([group,*mode]))
