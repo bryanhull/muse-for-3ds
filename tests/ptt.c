@@ -8,6 +8,7 @@
 #define KEY_START (1u<<3)
 #define KEY_SELECT (1u<<2)
 #define KEY_ZL (1u<<14)
+#define KEY_ZR (1u<<15)
 #define KEY_TOUCH (1u<<20)
 #define MUSE_PLATFORM_H
 #define mkdir(...) 0

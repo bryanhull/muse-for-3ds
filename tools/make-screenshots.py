@@ -406,11 +406,12 @@ def make_feature(frames, scenario, path, sideways=None):
 def main():
     os.makedirs(OUT_DIR, exist_ok=True)
     names = ["signin", "home", "chat", "thinking", "recording", "voice",
-             "recording_cw", "autorotate_cw", "reader", "choices", "pair", "confirm"]
+             "recording_cw", "autorotate_cw", "reader", "choices", "pair", "confirm",
+             "settings", "settings_confirm"]
     frames = render_frames(names)
 
     make_hero(frames, os.path.join(OUT_DIR, "hero.png"))
-    for name in ("reader", "choices", "pair", "confirm"):
+    for name in ("reader", "choices", "pair", "confirm", "settings", "settings_confirm"):
         make_feature(frames, name, os.path.join(OUT_DIR, name + ".png"))
     make_feature(frames, "signin", os.path.join(OUT_DIR, "signin.png"))
     make_feature(frames, "home", os.path.join(OUT_DIR, "home.png"))
