@@ -55,6 +55,7 @@ static const char *AUTOROT_FILE = "sdmc:/muse/autorotate.txt";
 static int g_ptt_recording = 0; // mic is sampling this press
 static int g_ptt_latched = 0;   // auto-finished at max length; wait for release
 static int g_voice_turn = 0;    // a voice note is awaiting transcript/reply
+static int g_delivery_warn = 0; // "check delivery" warning deferred past the sheet
 static char draft[1024], owner[160], resume_id[64], resume_title[96];
 static int resume_side, retry_count, sleeping, wake_pending;
 static int connecting;
@@ -775,6 +776,17 @@ int main(int argc, char **argv)
         }
         if (ui_settings_is_open()) {
             unsigned s_now = net_now_ms();
+            // Route touch to the sheet as well: taps activate a row, drags
+            // scroll. The final continue keeps it away from chat actions.
+            {
+                touchPosition tp;
+                hidTouchRead(&tp);
+                int t_down = (down & KEY_TOUCH) != 0;
+                int t_held = (held & KEY_TOUCH) != 0 && !t_down;
+                int t_up = (released & KEY_TOUCH) != 0;
+                if (t_down || t_held || t_up)
+                    ui_handle_touch(t_down, t_held, t_up, (int)tp.px, (int)tp.py);
+            }
             ui_settings_input(down, held, s_now);
             ui_settings_event_t ev;
             while (ui_settings_take(&ev)) {
@@ -794,10 +806,26 @@ int main(int argc, char **argv)
                     break;
                 }
             }
-            if (g_ui.connected && link_housekeeping(s_now) < 0)
-                reconnect_later();
+            // Let setup keep enforcing its listening/approval deadlines while
+            // the sheet hides the sign-in screen.
+            if (g_ui.signin_active &&
+                setup_poll(&g_ui.setup, s_now) < 0)
+                snprintf(g_ui.error, sizeof(g_ui.error), "Setup expired. Try again.");
+            if (g_ui.connected) {
+                int waiting = muse_busy();
+                if (link_housekeeping(s_now) < 0) {
+                    // The sheet bypasses draw_toast(), so remember the warning
+                    // and show it once the sheet is closed.
+                    if (waiting) g_delivery_warn = 1;
+                    reconnect_later();
+                }
+            }
             ui_draw(&g_ui, net_now_ms());
             continue;
+        }
+        if (g_delivery_warn) {
+            g_delivery_warn = 0;
+            ui_toast("Check delivery before retry", net_now_ms());
         }
         if (g_ui.signin_active) {
             setup_input(down,net_now_ms());

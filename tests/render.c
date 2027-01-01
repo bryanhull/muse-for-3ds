@@ -211,6 +211,17 @@ int main(void) {
         while (ui_settings_take(&ev)) evs++;
         f += evs != 1;
 
+        // rotated (CCW) touch mapping: canvas (u,v) = (100, ty) -> physical
+        // px = 320 - v, py = u
+        ui_set_rotation(2);
+        ui_draw(&st, 30000);
+        ui_handle_touch(1, 0, 0, 320 - (int)ty, 100);
+        ui_handle_touch(0, 0, 1, 0, 0);
+        ui_set_rotation(0);
+        evs = 0;
+        while (ui_settings_take(&ev)) evs++;
+        f += evs != 1;
+
         // draw budget with the sheet open at every rotation
         for (int rot = 0; rot < 3; rot++) {
             ui_set_rotation(rot);
